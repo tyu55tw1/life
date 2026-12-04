@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.6";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.7";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -45,6 +45,12 @@
     let r;
     try { r = await fetch(url, {method, headers, body: body || undefined}); }
     catch (e) { throw new PhoneError(B() ? "連不到網站（手機有沒有網路？）" : "這個網站要在生活助手 App 裡才查得到（瀏覽器會被擋）"); }
+    if (headers["X-Want"] === "base64") {
+      const u = new Uint8Array(await r.arrayBuffer());
+      let s = "";
+      for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+      return {status: r.status, body: btoa(s), b64: true};
+    }
     return {status: r.status, body: await r.text()};
   }
   async function getJson(url, opt) {
@@ -493,6 +499,117 @@
       within(cached("al_eq", 300, earthquakes, o), 12000)]);
     const t = new Date(Date.now() + 8 * 3600000), z = n => String(n).padStart(2, "0");
     return {cl, ty, wn, eq, now: `${t.getUTCFullYear()}/${z(t.getUTCMonth() + 1)}/${z(t.getUTCDate())} ${z(t.getUTCHours())}:${z(t.getUTCMinutes())}`};
+  };
+
+  // ── 停水停電（第 2 步，12/05）：daily.parse_power_zip／parse_water／power_for／water_for＋api.api_outage 照搬 ──
+  // 台電停電是 zip（每個區處一個 CSV）→ 外殼 1.1 起 X-Want: base64 代查，手機自己解壓（DecompressionStream deflate-raw）
+  const POWER_URL = "https://service.taipower.com.tw/data/opendata/apply/file/d077004/001.zip";
+  const WATER_URL = "https://web.water.gov.tw/wateroffapi/openData/export/json";
+  const WDN = "一二三四五六日";
+  const twS = s => String(s || "").replace(/臺/g, "台").trim();
+  function twClock() {
+    const t = new Date(Date.now() + 8 * 3600000), z = n => String(n).padStart(2, "0");
+    return {day: `${t.getUTCFullYear()}-${z(t.getUTCMonth() + 1)}-${z(t.getUTCDate())}`, hm: `${z(t.getUTCHours())}:${z(t.getUTCMinutes())}`};
+  }
+  async function unzip(bytes) {
+    // 只讀中央目錄：{檔名: Uint8Array}（存檔方式 0 不壓縮、8 deflate）
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let e = bytes.length - 22;
+    while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+    if (e < 0) throw new PhoneError("停電資料檔壞了，等一下再試");
+    const out = {}, dec = new TextDecoder();
+    for (let i = 0, p = v.getUint32(e + 16, true), n = v.getUint16(e + 10, true); i < n; i++) {
+      const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true);
+      const name = dec.decode(bytes.subarray(p + 46, p + 46 + nl)), lh = v.getUint32(p + 42, true);
+      p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+      const st = lh + 30 + v.getUint16(lh + 26, true) + v.getUint16(lh + 28, true), raw = bytes.subarray(st, st + size);
+      out[name] = method === 0 ? raw : new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+    }
+    return out;
+  }
+  function csvRows(text) {
+    // 跟 Python csv.reader 一樣：雙引號包起來的欄位可以有逗號、換行，"" 是一個引號
+    const rows = []; let row = [], f = "", q = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+      else if (c === '"') q = true;
+      else if (c === ",") { row.push(f); f = ""; }
+      else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(f); rows.push(row); row = []; f = ""; }
+      else f += c;
+    }
+    if (f || row.length) { row.push(f); rows.push(row); }
+    return rows;
+  }
+  const SPAN = /(\d{4})\/(\d{1,2})\/(\d{1,2})\s*(\d{1,2}:\d{2})\s*~\s*(\d{1,2}:\d{2})/;
+  async function fetchPower(today) {
+    const r = await http(POWER_URL, {headers: {"X-Want": "base64"}, timeout: 60000});
+    if (!r.b64) throw new PhoneError("停電要把生活助手 App 更新到 1.1 以上才查得到");
+    if (r.status >= 400) throw new PhoneError(`台電資料暫時有問題（HTTP ${r.status}）`);
+    const bin = atob(r.body), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const files = await unzip(bytes), groups = new Map(), z = n => String(n).padStart(2, "0");
+    for (const [n, data] of Object.entries(files)) {
+      if (!/^\d+\.csv$/.test(n)) continue;
+      for (const row of csvRows(new TextDecoder().decode(data).replace(/^\uFEFF/, ""))) {
+        if (row.length < 6 || row[0] === "營業區處") continue;
+        for (const span of [row[3], row[4]]) {
+          const m = SPAN.exec(span || "");
+          if (!m) continue;
+          const d = `${m[1]}-${z(+m[2])}-${z(+m[3])}`;
+          if (d < today) continue;
+          const k = [row[1], d, m[4], m[5]].join("|");
+          if (!groups.has(k)) groups.set(k, {office: row[0], id: row[1], work: row[2], date: d, start: m[4], end: m[5], areas: []});
+          const g = groups.get(k);
+          if (row[5] && !g.areas.includes(row[5])) g.areas.push(row[5]);
+        }
+      }
+    }
+    return [...groups.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+  }
+  async function fetchWater() {
+    const nn = v => (v === null || v === undefined || v === "null" || v === "[]" ? "" : String(v).replace(/^\[+|\]+$/g, ""));
+    const dt = s => (/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s || "") ? s : null);
+    const rows = (await getJson(WATER_URL)).map(x => ({id: x["案件編號"] || "", start: dt(x["案件日期時間"]), end: dt(x["恢復日期時間"]),
+      type: x["案件類型"] || "", county: x["影響縣市"] || "", district: x["影響行政區"] || "", area: nn(x["停水地區"]),
+      reason: nn(x["停水原因"]), low: nn(x["降壓地區"]), homes: x["影響戶數"] || "", tel: x["連絡電話"] || "", office: x["場所"] || ""}));
+    return rows.sort((a, b) => ((a.start || "9") < (b.start || "9") ? -1 : (a.start || "9") > (b.start || "9") ? 1 : 0));
+  }
+  const matchPlace = (text, county, district, kw) => {
+    const t = twS(text);
+    return (!county || t.includes(twS(county)) || t.slice(0, 4).includes(twS(county).slice(0, 2))) &&
+      (!district || t.includes(twS(district))) && (!kw || t.includes(twS(kw)));
+  };
+  function powerFor(rows, county, district, kw, now) {
+    const out = [];
+    for (const g of rows) {
+      if (now && g.date === now.day && g.end < now.hm) continue;   // 今天已經結束的
+      const areas = g.areas.filter(a => matchPlace(a, county, district, kw));
+      if (areas.length) out.push(Object.assign({}, g, {areas}));
+    }
+    return out;
+  }
+  function waterFor(rows, county, district, kw, today) {
+    const now = today + " 00:00:00";
+    return rows.filter(w => !(w.end && w.end < now) && twS(county) === twS(w.county) &&
+      (!district || (twS(w.district) + twS(w.area)).includes(twS(district))) &&
+      (!kw || twS(`${w.county}${w.district}${w.area}${w.low}`).includes(twS(kw))));
+  }
+  const dayDiff = (a, b) => Math.round((Date.parse(a) - Date.parse(b)) / 86400000);
+  function whenText(d, today) {
+    const n = dayDiff(d, today), dd = new Date(Date.parse(d));
+    return n === 0 ? "今天" : n === 1 ? "明天" : n === 2 ? "後天" : `${dd.getUTCMonth() + 1}/${dd.getUTCDate()}(${WDN[(dd.getUTCDay() + 6) % 7]})`;
+  }
+  H.outage = async q => {
+    const county = q.county || "臺南市", district = q.district || "", kw = String(q.kw || "").trim();
+    const now = twClock(), o = {force: !!q.refresh};
+    const [pw, wt] = await Promise.all([
+      within(cached("out_pw", 3600, () => fetchPower(now.day), o), 25000),
+      within(cached("out_wt", 600, fetchWater, o), 25000)]);
+    const p = pw === null ? null : powerFor(pw, county, district, kw, now).map(g => Object.assign(g, {when: whenText(g.date, now.day), soon: dayDiff(g.date, now.day) <= 1})).slice(0, 80);
+    const w = wt === null ? null : waterFor(wt, county, district, kw, now.day).map(x => Object.assign({}, x,
+      {span: x.start && x.end ? `${x.start.slice(5, 10).replace("-", "/")} ${x.start.slice(11, 16)}~${x.end.slice(5, 10).replace("-", "/")} ${x.end.slice(11, 16)}` : "—"}));
+    return {power: p, water: w, taipei: twS(county) === "台北市", time: now.hm};
   };
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
