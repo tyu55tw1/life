@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.7";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.8";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -610,6 +610,100 @@
     const w = wt === null ? null : waterFor(wt, county, district, kw, now.day).map(x => Object.assign({}, x,
       {span: x.start && x.end ? `${x.start.slice(5, 10).replace("-", "/")} ${x.start.slice(11, 16)}~${x.end.slice(5, 10).replace("-", "/")} ${x.end.slice(11, 16)}` : "—"}));
     return {power: p, water: w, taipei: twS(county) === "台北市", time: now.hm};
+  };
+
+  // ── 今天要注意（第 2 步，12/05）：api.api_mine 照搬。畫面只送垃圾車常用點、停水停電地區、繳費、訂閱（公車、漫畫電腦版也沒送） ──
+  const addDays = (d, n) => new Date(Date.parse(d) + n * 86400000).toISOString().slice(0, 10);
+  const wdOf = d => (new Date(Date.parse(d)).getUTCDay() + 6) % 7;   // 跟 Python weekday() 一樣：一＝0
+  function outageAlerts(pw, wt, now, county, district, kw, days = 2) {
+    const today = now.day, end = addDays(today, days);
+    const p = powerFor(pw || [], county, district, kw, now).filter(g => g.date <= end);
+    const w = waterFor(wt || [], county, district, kw, today).filter(x => x.start && x.start.slice(0, 10) <= end);
+    const out = [], byday = new Map();
+    for (const g of p) { if (!byday.has(g.date)) byday.set(g.date, []); byday.get(g.date).push(g); }
+    for (const d of [...byday.keys()].sort()) {
+      const gs = byday.get(d), n = dayDiff(d, today), dd = new Date(Date.parse(d));
+      const when = n === 0 ? "今天" : n === 1 ? "明天" : `${dd.getUTCMonth() + 1}/${dd.getUTCDate()}`;
+      const span = `${gs.map(g => g.start).sort()[0]}~${gs.map(g => g.end).sort().pop()}`;
+      out.push({icon: "⚡", text: `${when} ${span} 你這區有 ${gs.length} 處計畫停電`});
+    }
+    for (const x of w.slice(0, 3)) out.push({icon: "💧", text: `${x.start.slice(5, 10).replace("-", "/")} ${x.start.slice(11, 16)} 起停水:${x.area.slice(0, 60)}`});
+    return out;
+  }
+  function nextVisit(p, now, skip) {
+    if (!p.time) return null;
+    const days = new Set(p.garbage && p.garbage.length ? p.garbage : [0, 1, 2, 3, 4, 5, 6]);
+    for (let off = 0; off < 8; off++) {
+      const d = addDays(now.day, off);
+      if (days.has(wdOf(d)) && !skip.has(d) && (off || p.time >= now.hm)) return [d, p.time];
+    }
+    return null;
+  }
+  async function garbageNext(p, now, city) {
+    const today = now.day, stop = new Set();
+    const cl = city ? await within(cached("al_cl", 300, closures), 8000) : null;
+    for (const [name, text] of (cl && cl.rows) || []) {
+      if (name.replace(/台/g, "臺") !== city.replace(/台/g, "臺")) continue;
+      if (text.includes("今天停止上班")) stop.add(today);
+      if (text.includes("明天停止上班")) stop.add(addDays(today, 1));
+    }
+    const nv = nextVisit(p, now, stop), n = nv ? dayDiff(nv[0], today) : null, gdays = new Set(p.garbage && p.garbage.length ? p.garbage : [0, 1, 2, 3, 4, 5, 6]);
+    const dd = nv && new Date(Date.parse(nv[0]));
+    const when = !nv ? "—" : `${n === 0 ? "今天" : n === 1 ? "明天" : n === 2 ? "後天" : `${dd.getUTCMonth() + 1}/${dd.getUTCDate()}(${WDN[wdOf(nv[0])]})`} ${nv[1]}`;
+    const gToday = gdays.has(wdOf(today)), tomorrow = addDays(today, 1);
+    return {name: p.name || "", when, today: stop.has(today) && gToday ? "stop" : gToday ? "yes" : "no", recycle: (p.recycle || []).includes(wdOf(today)),
+      tomorrow_stop: stop.has(tomorrow) && gdays.has(wdOf(tomorrow))};
+  }
+  function clampDay(y, m, d) {
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate(), z = n => String(n).padStart(2, "0");
+    return `${y}-${z(m)}-${z(Math.min(Math.max(parseInt(d || 1, 10) || 1, 1), last))}`;
+  }
+  function nextDue(it, today) {   // daily.next_due：每月(day)、每年(month, day)、單次(date)
+    const y = +today.slice(0, 4), m = +today.slice(5, 7);
+    if (it.kind === "每月" && it.day !== undefined) { const d = clampDay(y, m, it.day); return d >= today ? d : clampDay(m === 12 ? y + 1 : y, m % 12 + 1, it.day); }
+    if (it.kind === "每年" && it.day !== undefined && it.month !== undefined) { const d = clampDay(y, +it.month, it.day); return d >= today ? d : clampDay(y + 1, +it.month, it.day); }
+    if (it.kind === "單次" && /^\d{4}-\d\d-\d\d$/.test(it.date || "")) return it.date;
+    return null;
+  }
+  function dueItems(dues, subs, today) {
+    const out = [];
+    for (const it of dues || []) {
+      let d = nextDue(it, today);
+      if (d && it.paid === d) {
+        if (it.kind === "單次") continue;
+        d = nextDue(it, addDays(d, 1));
+      }
+      if (d) out.push(Object.assign({}, it, {due: d}));
+    }
+    for (const s of subs || []) {
+      const it = {name: `🔁 ${s.name} 扣款 ${Math.round(parseFloat(s.amt) || 0).toLocaleString("en-US")} 元`, kind: s.cycle || "每月",
+        day: s.day || 1, month: s.month || 1, before: 2};
+      const d = nextDue(it, today);
+      if (d) out.push(Object.assign({}, it, {due: d}));
+    }
+    return out.sort((a, b) => (a.due < b.due ? -1 : a.due > b.due ? 1 : 0)).map(x => {
+      const n = dayDiff(x.due, today), before = parseInt(x.before, 10) || 3;
+      return {name: x.name, left: n, md: `${+x.due.slice(5, 7)}/${+x.due.slice(8, 10)}`,
+        color: n < 0 || n <= Math.min(before, 3) ? "red" : n <= before ? "amber" : "",
+        text: n < 0 ? `已過期 ${-n} 天` : n === 0 ? "就是今天" : `還剩 ${n} 天`};
+    });
+  }
+  H.mine = async (q, b) => {
+    b = b || {};
+    const now = twClock(), jobs = {};
+    const gf = b.garbage_fav;
+    if (gf && typeof gf === "object" && !Array.isArray(gf)) jobs.garbage = () => garbageNext(gf, now, gf.city || b.garbage_city || "臺南市");
+    if (b.out_county) jobs.outage = async () => {
+      const [pw, wt] = await Promise.all([within(cached("out_pw", 3600, () => fetchPower(now.day)), 25000), within(cached("out_wt", 600, fetchWater), 25000)]);
+      return outageAlerts(pw, wt, now, b.out_county, b.out_district || "", b.out_kw || "");
+    };
+    const got = {};
+    await Promise.all(Object.entries(jobs).map(([k, fn]) => within(fn(), 8000).then(v => { got[k] = v; })));
+    const subs = b.subs || [];
+    let dues = [], cost = 0;
+    try { dues = dueItems(b.dues, subs, now.day); } catch (e) { dues = []; }
+    for (const s of subs) cost += (parseFloat(s.amt) || 0) / (s.cycle === "每年" ? 12 : 1);
+    return {bus: null, garbage: got.garbage ?? null, outage: got.outage ?? null, comics: null, dues, sub_cost: cost, time: now.hm};
   };
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
