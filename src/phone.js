@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.4";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.5";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -353,6 +353,63 @@
       return {days, lw: longWeekends(days), hacks};
     }, {persist: true});
   };
+  // 地址、地標 → 座標（同電腦版 api_geo，OpenStreetMap Nominatim，有 CORS）
+  H.geo = async q => {
+    const s = String(q.q || "").trim().slice(0, 80);
+    if (!s) throw new PhoneError("請輸入地址或地標");
+    const m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(s);
+    if (m) return {places: [{lat: parseFloat(m[1]), lon: parseFloat(m[2]), name: s}]};
+    const j = await cached("geo:" + s, 86400, () => getJson("https://nominatim.openstreetmap.org/search?format=json&countrycodes=tw&limit=1" +
+      "&accept-language=zh-TW&q=" + encodeURIComponent(s)), {persist: true});
+    return {places: Array.isArray(j) && j.length ? [{lat: parseFloat(j[0].lat), lon: parseFloat(j[0].lon), name: j[0].display_name || s}] : []};
+  };
+  // 中油牌價（同電腦版 core.fetch_oil：先讀歷史牌價表算漲跌，失敗再用即時 API；兩個都沒有 CORS → 外殼代查）
+  const OIL_HISTORY_URL = "https://www.cpc.com.tw/historyprice.aspx?n=2890";
+  const OIL_API_URL = "https://vipmbr.cpc.com.tw/CPCSTN/ListPriceWebService.asmx/getCPCMainProdListPrice_Chinese";
+  const unHtml = s => s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/&amp;/g, "&");
+  const tdText = s => unHtml(s.replace(/<[^>]*>/g, "")).replace(/\s+/g, "");   // 跟 BeautifulSoup get_text(strip=True) 差不多
+  const oilPrice = s => { const t = String(s == null ? "" : s).replace(/,/g, "").trim(); const v = t === "" ? NaN : Number(t); return isFinite(v) && v >= 5 && v <= 200 ? v : null; };
+  function parseCpcHistory(html) {
+    const out = [];
+    for (const tr of html.split(/<tr[\s>]/i).slice(1)) {
+      const tds = [...tr.split(/<\/tr>/i)[0].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map(m => tdText(m[1]));
+      if (tds.length >= 5 && tds[0].includes("/")) {
+        const prices = tds.slice(1, 5).map(oilPrice);
+        if (prices.every(p => p !== null)) out.push([tds[0], prices]);
+      }
+    }
+    return out;
+  }
+  function parseCpcApi(text) {
+    const m = /\[[\s\S]*\]/.exec(unHtml(text));
+    if (!m) return null;
+    let items;
+    try { items = JSON.parse(m[0]); } catch (e) { return null; }
+    const found = {};
+    let stamp = "";
+    for (const it of items) {
+      const name = String(it["產品名稱"] || ""), price = oilPrice(it["參考牌價"]);
+      stamp = stamp || String(it["更新時間"] || it["生效日期"] || "");
+      if (price === null) continue;
+      ["92", "95", "98", "柴油"].forEach((k, i) => { if (name.includes(k) && !(i in found)) found[i] = price; });
+    }
+    return Object.keys(found).length === 4 ? [stamp, [0, 1, 2, 3].map(i => found[i])] : null;
+  }
+  H.oil = async () => cached("oil", 1800, async () => {
+    let err = null;
+    try {
+      const r = await http(OIL_HISTORY_URL);
+      const rows = r.status < 400 ? parseCpcHistory(r.body) : [];
+      if (rows.length) return {date: rows[0][0], prices: rows[0][1], prev: rows.length > 1 ? rows[1][1] : null, src: "中油歷史牌價"};
+    } catch (e) { err = e; }
+    try {
+      const r = await http(OIL_API_URL);
+      const res = r.status < 400 ? parseCpcApi(r.body) : null;
+      if (res) return {date: res[0], prices: res[1], prev: null, src: "中油即時牌價"};
+    } catch (e) { err = err || e; }
+    throw new PhoneError(`讀不到中油牌價（${err ? err.message : "格式不符"}）`);
+  }, {persist: true});
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
   async function api(name, params = null, body = undefined) {
