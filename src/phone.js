@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.5";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.6";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -410,6 +410,90 @@
     } catch (e) { err = err || e; }
     throw new PhoneError(`讀不到中油牌價（${err ? err.message : "格式不符"}）`);
   }, {persist: true});
+  // ── 停班停課、颱風、警特報、地震（同電腦版 api_alerts／life.py；四個網站都沒有 CORS → 外殼代查；哪個抓不到那一項就是 null）──
+  const CWA = "https://www.cwa.gov.tw";
+  const WARN_JS = CWA + "/Data/js/warn/Warning_Content.js", EQ_LIST = CWA + "/V8/C/E/MOD/EQ_ROW.html";
+  const TY_JS = CWA + "/Data/js/typhoon/TY_NEWS-Data.js", DGPA_URL = "https://www.dgpa.gov.tw/typh/daily/nds.html";
+  const JS_STR = "'((?:[^'\\\\]|\\\\.)*)'";
+  const jsUnescape = s => s.replace(/\\n/g, "\n").replace(/\\'/g, "'").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  // 跟 BeautifulSoup get_text(分隔, strip=True) 一樣：每段文字去頭尾空白、空的不要、用分隔接起來（註解、script 不算）
+  const textOf = (html, sep = " ") => html.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, "")
+    .split(/<[^>]*>/).map(s => unHtml(s).trim()).filter(s => s).join(sep);
+  const cells = tr => [...tr.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map(m => textOf(m[1]));
+  const rowsOf = html => html.replace(/<!--[\s\S]*?-->/g, "").split(/<tr\b/i).slice(1).map(s => s.split(/<\/tr>/i)[0]);
+  const getText = async url => { const r = await http(url); if (r.status >= 400) throw new PhoneError(`HTTP ${r.status}`); return r.body; };
+  function parseCwaWarnings(js) {
+    const pat = new RegExp("'(\\w+)'\\s*:\\s*\\{\\s*'C'\\s*:\\s*\\{\\s*'title'\\s*:\\s*" + JS_STR + "\\s*,\\s*'issued'\\s*:\\s*" + JS_STR +
+      "\\s*,\\s*'validto'\\s*:\\s*" + JS_STR + "\\s*,\\s*'content'\\s*:\\s*" + JS_STR, "g");
+    return [...js.matchAll(pat)].map(([, id, title, issued, validto, content]) => ({id, title: jsUnescape(title), issued, validto,
+      content: jsUnescape(content).trim().replace(/^發布時間[:：]\s*\S+\s+\S+\s*/, "").trim()}));
+  }
+  function parseEarthquakes(html) {
+    const out = [];
+    for (const tr of rowsOf(html)) {
+      const tds = cells(tr), txt = tds.join(" ");
+      const mT = /(\d{2}\/\d{2} \d{2}:\d{2})/.exec(txt), mM = /規模\s*([\d.]+)/.exec(txt);
+      if (!(mT && mM)) continue;
+      const mP = /地點\s*(.+?)\s*深度/.exec(txt), mD = /深度\s*([\d.]+)\s*km/.exec(txt), mI = /(\d)\s*級/.exec(txt);
+      const place = mP ? mP[1] : "", short = /\(位於(.+?)\)/.exec(place), a = /<a\b[^>]*\bhref="([^"]*)"/i.exec(tr);
+      const dep = mD ? parseFloat(mD[1]) : NaN;
+      out.push({no: tds.length && tds[0] !== "小區域" ? tds[0] : "", local: !!(tds.length && tds[0] === "小區域"),
+        time: mT[1], intensity: mI ? +mI[1] : null, mag: parseFloat(mM[1]), depth: isFinite(dep) ? dep : null, place,
+        where: short ? short[1] : place, url: a && a[1].startsWith("/") ? CWA + unHtml(a[1]) : ""});
+    }
+    return out;
+  }
+  const haversine = (la1, lo1, la2, lo2) => { const p = Math.PI / 180;
+    const a = Math.sin((la2 - la1) * p / 2) ** 2 + Math.cos(la1 * p) * Math.cos(la2 * p) * Math.sin((lo2 - lo1) * p / 2) ** 2;
+    return 12742 * Math.asin(Math.sqrt(a)); };
+  async function earthquakes() {
+    try { const eq = parseEarthquakes(await getText(EQ_LIST)); if (eq.length) return eq; } catch (e) { /* 改用 USGS */ }
+    // 備援：USGS（只有規模 4 以上，沒有震度）
+    const j = await getJson("https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&minlatitude=21&maxlatitude=26.5" +
+      "&minlongitude=119&maxlongitude=123&minmagnitude=4&limit=15&orderby=time");
+    const XY = window.LIFE_META.county_xy || {};
+    return (j.features || []).map(f => {
+      const p = f.properties, [lon, lat, dep] = f.geometry.coordinates;
+      const t = new Date(p.time + 8 * 3600000), z = n => String(n).padStart(2, "0");
+      const near = Object.keys(XY).reduce((b, c) => (b === null || haversine(lat, lon, ...XY[c]) < haversine(lat, lon, ...XY[b]) ? c : b), null);
+      return {no: "", local: false, time: `${z(t.getUTCMonth() + 1)}/${z(t.getUTCDate())} ${z(t.getUTCHours())}:${z(t.getUTCMinutes())}`,
+        intensity: null, mag: p.mag == null ? null : p.mag, depth: dep, place: `${near}附近(USGS)`, where: `${near}附近`, url: p.url || ""};
+    });
+  }
+  function parseTyphoons(js) {
+    const m = /TY_LIST_1\['C'\]\s*=\s*([\s\S]+?);\s*\n/.exec(js);
+    if (!m) return [];
+    const html = [...m[1].matchAll(new RegExp(JS_STR, "g"))].map(x => jsUnescape(x[1])).join("");
+    // div.panel：class 裡有「panel」這個字（panel-heading、panel-body 不算）
+    const PANEL = /^<div\b[^>]*\bclass="(?:[^"]*\s)?panel(?:\s[^"]*)?"/i;
+    return html.split(/(?=<div\b[^>]*\bclass="(?:[^"]*\s)?panel(?:\s[^"]*)?")/i).filter(s => PANEL.test(s)).map(panel => {
+      const a = /<a\b[^>]*>([\s\S]*?)<\/a>/i.exec(panel), ah = a ? a[1] : "";
+      const span = cls => { const s = new RegExp(`<span\\b[^>]*class="(?:[^"]*\\s)?${cls}(?:\\s[^"]*)?"[^>]*>([\\s\\S]*?)</span>`, "i").exec(ah); return s ? textOf(s[1], "") : ""; };
+      const head = a ? textOf(ah) : "", en = /國際命名\s*(\S+)/.exec(head), no = /編號第\s*(\d+)\s*號/.exec(head);
+      const bi = panel.search(/<[a-z]+\b[^>]*class="(?:[^"]*\s)?panel-body(?:\s[^"]*)?"/i);
+      return {name: span("fa-blue"), strength: span("fa-red"), en: en ? en[1] : "", no: no ? no[1] : "", desc: bi >= 0 ? textOf(panel.slice(bi), "") : ""};
+    });
+  }
+  async function closures() {
+    const html = await getText(DGPA_URL), rows = [];
+    for (const tr of rowsOf(html)) {
+      const tds = cells(tr);
+      if (tds.length === 2 && tds[0] && !tds[0].includes("縣市名稱") && tds[0].length <= 12) rows.push([tds[0], tds[1]]);
+    }
+    const m = /更新時間[:：]?\s*([\d/]+\s*[\d:]+)/.exec(textOf(html));
+    return {rows, upd: m ? m[1] : ""};
+  }
+  const within = (p, ms) => Promise.race([p.catch(() => null), new Promise(r => setTimeout(() => r(null), ms))]);
+  H.alerts = async q => {
+    const o = {force: !!q.refresh, noStale: true};
+    const [cl, ty, wn, eq] = await Promise.all([
+      within(cached("al_cl", 300, closures, o), 12000),
+      within(cached("al_ty", 600, async () => parseTyphoons(await getText(TY_JS)), o), 12000),
+      within(cached("al_wn", 300, async () => parseCwaWarnings(await getText(WARN_JS)), o), 12000),
+      within(cached("al_eq", 300, earthquakes, o), 12000)]);
+    const t = new Date(Date.now() + 8 * 3600000), z = n => String(n).padStart(2, "0");
+    return {cl, ty, wn, eq, now: `${t.getUTCFullYear()}/${z(t.getUTCMonth() + 1)}/${z(t.getUTCDate())} ${z(t.getUTCHours())}:${z(t.getUTCMinutes())}`};
+  };
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
   async function api(name, params = null, body = undefined) {
