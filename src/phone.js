@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.3";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.4";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -217,6 +217,82 @@
     return {name: hit[1], col: hit[2], tip: hit[3]};
   }
 
+  // ── 國定假日／補班、連假、請假攻略（第 2 步，12/05）：life.parse_calendar／long_weekends／leave_hacks 照搬；
+  //    資料是人事總處行事曆的 jsDelivr 鏡像（有 CORS）。日期一律用 "YYYY-MM-DD" 字串，加減天數用 UTC 算，不受手機時區影響 ──
+  const CAL_URL = "https://cdn.jsdelivr.net/gh/ruyut/TaiwanCalendar/data/{year}.json";
+  const dAdd = (s, n) => new Date(Date.UTC(+s.slice(0, 4), s.slice(5, 7) - 1, +s.slice(8, 10)) + n * 86400000).toISOString().slice(0, 10);
+  const dWd = s => (new Date(Date.UTC(+s.slice(0, 4), s.slice(5, 7) - 1, +s.slice(8, 10))).getUTCDay() + 6) % 7;   // 週一＝0（同 Python）
+  const dDiff = (a, b) => Math.round((Date.UTC(+a.slice(0, 4), a.slice(5, 7) - 1, +a.slice(8, 10)) - Date.UTC(+b.slice(0, 4), b.slice(5, 7) - 1, +b.slice(8, 10))) / 86400000);
+  const twYear = () => new Date(Date.now() + 8 * 3600000).getUTCFullYear();
+  async function calYear(year) {
+    const rows = await getJson(CAL_URL.replace("{year}", year));
+    const out = [];
+    for (const r of Array.isArray(rows) ? rows : []) {
+      const m = /^(\d{4})(\d\d)(\d\d)$/.exec(String(r.date || ""));
+      if (!m) continue;
+      const d = `${m[1]}-${m[2]}-${m[3]}`, off = !!r.isHoliday;
+      out.push({date: d, off, desc: (r.description || "").trim(), makeup: !off && dWd(d) >= 5});
+    }
+    return out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }
+  function longWeekends(days, minLen = 3) {
+    const out = [];
+    let run = [];
+    for (const d of days.concat([{date: null, off: false}])) {
+      if (d.off) { run.push(d); continue; }
+      if (run.length >= minLen) {
+        let names = run.filter(x => x.desc && x.desc !== "補假").map(x => x.desc);
+        if (!names.length) names = run.filter(x => x.desc).map(x => x.desc);
+        out.push({start: run[0].date, end: run[run.length - 1].date, days: run.length, name: [...new Set(names.filter(n => n))].join("、") || "連假"});
+      }
+      run = [];
+    }
+    return out;
+  }
+  function leaveHacks(days, maxLeave = 2, minGain = 4) {
+    const idx = {};
+    for (const d of days) idx[d.date] = d;
+    const out = [], seen = new Set();
+    const work = days.filter(d => !d.off && dWd(d.date) < 5).map(d => d.date);
+    work.forEach((start, i) => {
+      for (let k = 1; k <= maxLeave; k++) {
+        const leave = work.slice(i, i + k);
+        if (leave.length < k || dDiff(leave[k - 1], leave[0]) !== k - 1) continue;   // 請的假要連續
+        let lo = dAdd(leave[0], -1);
+        while (idx[lo] && idx[lo].off) lo = dAdd(lo, -1);
+        let hi = dAdd(leave[k - 1], 1);
+        while (idx[hi] && idx[hi].off) hi = dAdd(hi, 1);
+        lo = dAdd(lo, 1); hi = dAdd(hi, -1);
+        const total = dDiff(hi, lo) + 1;
+        let hasHoliday = false;
+        for (let j = 0; j < total; j++) { const x = idx[dAdd(lo, j)]; if (x && x.desc) { hasHoliday = true; break; } }
+        if (total >= minGain && hasHoliday && !seen.has(lo + hi) && total - k >= 3) {
+          seen.add(lo + hi);
+          out.push({leave, start: lo, end: hi, days: total, cost: k});
+        }
+      }
+    });
+    // 重疊的區間視為同一段假期；每段假期、每種請假天數只留連休最長的，且多請一天要至少多休 2 天才列出（同電腦版）
+    out.sort((a, b) => (a.start + a.end < b.start + b.end ? -1 : a.start + a.end > b.start + b.end ? 1 : 0));
+    const groups = [];
+    let cur = [], curEnd = null;
+    for (const x of out) {
+      if (cur.length && x.start > curEnd) { groups.push(cur); cur = []; }
+      cur.push(x);
+      curEnd = curEnd && cur.length > 1 ? (curEnd > x.end ? curEnd : x.end) : x.end;
+    }
+    if (cur.length) groups.push(cur);
+    const res = [];
+    for (const g of groups) {
+      const byCost = {};
+      for (const x of g) if (!byCost[x.cost] || x.days > byCost[x.cost].days) byCost[x.cost] = x;
+      let prev = 0;
+      for (const k of Object.keys(byCost).map(Number).sort((a, b) => a - b))
+        if (byCost[k].days >= prev + 2) { res.push(byCost[k]); prev = byCost[k].days; }
+    }
+    return res.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.cost - b.cost));
+  }
+
   // ── 各 API 的手機版（一個名稱一個函式：(網址參數, POST 內文) → 資料）。之後幾步一項一項補進來 ──
   const H = {
     meta: async () => Object.assign({}, window.LIFE_META, {has_tdx: !!(keys().tdxId && keys().tdxSecret), has_claude: false}),
@@ -258,6 +334,24 @@
       const d = {aqi: num(c.us_aqi), pm25: num(c.pm2_5), pm10: num(c.pm10), time: c.time || ""};
       return Object.assign(d, {county, lv: aqiLv(d.aqi)});
     },
+  };
+  H.holidays = async () => {
+    const y = twYear();
+    return cached("holidays:" + y, 3600 * 12, async () => {
+      let days = [];
+      for (const yy of [y, y + 1]) {   // 明年還沒公告就只有今年
+        try { days = days.concat(await calYear(yy)); } catch (e) { /* 這年抓不到就跳過 */ }
+      }
+      if (!days.length) throw new PhoneError("行事曆暫時取得失敗");
+      const idx = {};
+      for (const d of days) idx[d.date] = d;
+      const hacks = leaveHacks(days).map(x => {
+        const names = [];
+        for (let i = 0; i < x.days; i++) { const d = idx[dAdd(x.start, i)]; if (d && d.desc) names.push(d.desc); }
+        return Object.assign({}, x, {names: [...new Set(names)].join("、")});
+      });
+      return {days, lw: longWeekends(days), hacks};
+    }, {persist: true});
   };
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
