@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#eef2f0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1513" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="生活助手">
+<title>生活助手</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="ui.css">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="phone.css">
+</head>
+<body>
+<div class="app" id="app">
+  <div class="screen base">
+    <section class="pane" data-tab="today" hidden>
+      <header class="top"><div class="grow"><div class="sub" id="today-date"></div><h1>今天</h1></div>
+        <button class="iconbtn press" id="btn-set" aria-label="設定"></button></header>
+      <div class="scroll" id="today-scroll"><div id="today-body"></div></div>
+    </section>
+    <section class="pane" data-tab="life" hidden>
+      <header class="top"><div class="grow"><div class="sub">天氣、防災、停水停電、垃圾車…</div><h1>生活</h1></div></header>
+      <div class="scroll"><div id="life-body"></div></div>
+    </section>
+    <section class="pane" data-tab="money" hidden>
+      <header class="top"><div class="grow"><div class="sub">記帳、繳費、股票、匯率…</div><h1>理財</h1></div></header>
+      <div class="scroll"><div id="money-body"></div></div>
+    </section>
+    <section class="pane" data-tab="fun" hidden>
+      <header class="top"><div class="grow"><div class="sub">漫畫、吃什麼、電影、轉盤、樂透…</div><h1>娛樂</h1></div></header>
+      <div class="scroll"><div id="fun-body"></div></div>
+    </section>
+    <section class="pane" data-tab="tools" hidden>
+      <header class="top"><div class="grow"><div class="sub">分帳、換算、計時、大頭照…</div><h1>工具</h1></div></header>
+      <div class="scroll"><div id="tools-body"></div></div>
+    </section>
+  </div>
+</div>
+<!-- 生活助手手機版（2026-12-04 起）：畫面照電腦版（網頁版-plain\web 整份複製），手機版自己的在 phone.js、phone.css、meta.js -->
+<script src="ui.js"></script>
+<script src="meta.js"></script>
+<script src="phone.js"></script>
+<script src="app.js"></script>
+<script src="money.js"></script>
+<script src="fun.js"></script>
+</body>
+</html>
