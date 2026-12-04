@@ -1,4 +1,4 @@
-/* 🧰 生活助手手機版（Fold8 手機程式，2026-12-04 起）：畫面整份照電腦版（app.js、money.js、fun.js、ui.js、ui.css、app.css 從
+﻿/* 🧰 生活助手手機版（Fold8 手機程式，2026-12-04 起）：畫面整份照電腦版（app.js、money.js、fun.js、ui.js、ui.css、app.css 從
    E:\程式相關\網頁版-plain\web 複製，只在標「手機版」的地方改），這支檔案把「呼叫電腦 /api/xxx」換成手機自己查。
    - 載入順序：ui.js → meta.js → phone.js → app.js：在 app.js 拿 UI.api 之前換掉。
    - 金鑰（TDX、Gemini、氣象署、環境部）只存這支手機 localStorage「lifephone.keys」，不進 repo、不搬到電腦。
@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.1";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.2";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -110,10 +110,115 @@
   const ptr0 = UI.ptr;
   UI.ptr = (el, fn) => ptr0(el, (...a) => { forceUntil = Date.now() + 3000; return fn(...a); });
 
+  // ── 天氣（第 2 步，12/04）：跟電腦版一樣用 wttr.in（core.parse_weather／api.wx_hourly 照搬），氣象署之後再加 ──
+  const toInt = (v, d = 0) => { const n = parseInt(parseFloat(v), 10); return isNaN(n) ? d : n; };
+  const ZH_WX = {113: "晴朗", 116: "局部多雲", 119: "多雲", 122: "陰天", 143: "薄霧", 176: "局部有雨", 179: "局部有雪",
+    182: "局部有凍雨", 185: "局部有凍毛毛雨", 200: "局部有雷雨", 227: "吹雪", 230: "暴風雪", 248: "有霧",
+    260: "凍霧", 263: "零星毛毛雨", 266: "毛毛雨", 281: "凍毛毛雨", 284: "強凍毛毛雨", 293: "零星小雨",
+    296: "小雨", 299: "時有中雨", 302: "中雨", 305: "時有大雨", 308: "大雨", 311: "小凍雨", 314: "凍雨",
+    317: "小冰霰", 320: "冰霰", 323: "零星小雪", 326: "小雪", 329: "零星中雪", 332: "中雪", 335: "零星大雪",
+    338: "大雪", 350: "冰珠", 353: "小陣雨", 356: "大陣雨", 359: "豪雨", 362: "小陣冰霰", 365: "陣冰霰",
+    368: "小陣雪", 371: "陣雪", 374: "小陣冰珠", 377: "陣冰珠", 386: "局部雷陣雨", 389: "強雷陣雨",
+    392: "局部雷陣雪", 395: "強雷陣雪"};
+  const EN_ZH = [["thunder", "雷雨"], ["blizzard", "暴風雪"], ["snow", "下雪"], ["sleet", "冰霰"], ["freezing", "凍雨"],
+    ["heavy rain", "大雨"], ["torrential", "豪雨"], ["moderate rain", "中雨"], ["light rain", "小雨"],
+    ["shower", "陣雨"], ["drizzle", "毛毛雨"], ["rain", "有雨"], ["fog", "有霧"], ["mist", "薄霧"],
+    ["overcast", "陰天"], ["partly", "局部多雲"], ["cloud", "多雲"], ["sunny", "晴朗"], ["clear", "晴朗"]];
+  const wxText = n => { try { return n["lang_zh-tw"][0].value; } catch (e) { try { return n.weatherDesc[0].value; } catch (e2) { return ""; } } };
+  function zhDesc(n) {
+    n = n || {};
+    if (ZH_WX[n.weatherCode]) return ZH_WX[n.weatherCode];
+    const t = wxText(n);
+    if (/[一-鿿]/.test(t)) return t.replace(/[A-Za-z][A-Za-z\s\-/']*/g, "").trim();
+    const low = t.toLowerCase();
+    for (const [k, v] of EN_ZH) if (low.includes(k)) return v;
+    return low ? "—" : "";
+  }
+  function wxIcon(desc) {
+    const d = desc.toLowerCase(), has = (...a) => a.some(x => d.includes(x));
+    if (has("雷", "thunder")) return "⛈️";
+    if (has("雪", "snow", "sleet")) return "❄️";
+    if (has("雨", "rain", "drizzle", "shower")) return "🌧️";
+    if (has("霧", "fog", "mist")) return "🌫️";
+    if (has("晴", "sunny", "clear")) return "☀️";
+    if (has("多雲", "partly")) return "⛅";
+    if (has("雲", "cloud", "陰", "overcast")) return "☁️";
+    return "⛅";
+  }
+  function clothing(feel, rain, uv) {
+    let s = feel >= 30 ? "🔥 非常炎熱!穿短袖短褲,多喝水、注意防曬與中暑。" : feel >= 25 ? "😎 天氣偏熱,建議透氣的短袖或薄衫。" :
+      feel >= 20 ? "😊 舒適宜人,短袖搭配薄外套即可。" : feel >= 15 ? "🍃 有點涼意,建議長袖、帽T或夾克。" :
+      feel >= 10 ? "🧥 天氣寒冷,請穿厚外套或毛衣,注意保暖。" : "🥶 極冷!羽絨衣、圍巾、手套全副武裝。";
+    if (rain >= 40) s += "\n☔ 降雨機率偏高,出門記得帶傘。";
+    if (uv >= 6) s += "\n🧴 紫外線強,外出請擦防曬、戴帽子。";
+    return s;
+  }
+  const ymd = s => { const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s || ""); return m ? new Date(+m[1], m[2] - 1, +m[3]) : null; };
+  function parseWeather(j) {
+    const cur = j.current_condition[0];
+    const days = (j.weather || []).slice(0, 3).map(d => {
+      const hours = d.hourly || [];
+      const rain = Math.max(0, ...hours.map(h => toInt(h.chanceofrain)));
+      const mid = hours.length > 4 ? hours[4] : (hours[Math.floor(hours.length / 2)] || null);
+      const dt = ymd(d.date);
+      const desc = mid ? zhDesc(mid) : "";
+      return {label: dt ? `${dt.getMonth() + 1}/${dt.getDate()} (${"日一二三四五六"[dt.getDay()]})` : (d.date || ""),
+        hi: d.maxtempC || "-", lo: d.mintempC || "-", rain, desc, icon: wxIcon(desc)};
+    });
+    let area = "";
+    try { area = j.nearest_area[0].areaName[0].value; } catch (e) { /* 沒有就空的 */ }
+    const desc = zhDesc(cur);
+    let en = "";
+    try { en = cur.weatherDesc[0].value; } catch (e) { /* 沒有就空的 */ }
+    return {area: (window.LIFE_META.area_zh || {})[area] || area, temp: cur.temp_C || "-", feel: cur.FeelsLikeC || "-",
+      humid: cur.humidity || "-", wind: cur.windspeedKmph || "-", uv: cur.uvIndex || "0", vis: cur.visibility || "-",
+      desc: desc || en, icon: wxIcon(`${desc} ${en}`), rain: days.length ? days[0].rain : 0, days};
+  }
+  // 逐 3 小時（從當地現在往後 n 格）：wttr 只給 UTC 觀測時間，用經度推時差
+  function wxHourly(j, n = 9) {
+    const cur = j.current_condition[0];
+    let loc = null;
+    try {
+      const m = /^(\d\d):(\d\d) (AM|PM)$/.exec(cur.observation_time || "");
+      const lon = parseFloat(j.nearest_area[0].longitude);
+      const d0 = ymd(j.weather[0].date);
+      if (m && d0 && !isNaN(lon)) {
+        const mins = ((+m[1] % 12 + (m[3] === "PM" ? 12 : 0)) * 60 + +m[2] + Math.round(lon / 15) * 60 + 2880) % 1440;
+        loc = new Date(d0.getTime() + mins * 60000);
+      }
+    } catch (e) { /* 推不出來就全部列 */ }
+    const out = [];
+    for (const d of j.weather || []) {
+      const day = ymd(d.date);
+      if (!day) continue;
+      for (const h of d.hourly || []) {
+        const t = new Date(day.getTime() + Math.floor(toInt(h.time) / 100) * 3600000);
+        if (loc && t.getTime() + 3 * 3600000 <= loc.getTime()) continue;
+        const desc = zhDesc(h);
+        out.push({t: `${String(t.getHours()).padStart(2, "0")}時`, day: t.toDateString() !== (loc || t).toDateString(),
+          temp: h.tempC || "-", rain: toInt(h.chanceofrain), desc, icon: wxIcon(desc)});
+      }
+    }
+    if (out.length) out[0].t = "現在";
+    return out.slice(0, n);
+  }
+  // 原始資料：10 分鐘內共用（首頁、天氣頁）；查失敗有舊的就給舊的
+  const wxRaw = city => cached("wx:" + city, 600,
+    () => getJson(`https://wttr.in/${encodeURIComponent(city)}?format=j1&lang=zh-tw`, {timeout: 20000}));
+
   // ── 各 API 的手機版（一個名稱一個函式：(網址參數, POST 內文) → 資料）。之後幾步一項一項補進來 ──
   const H = {
     meta: async () => Object.assign({}, window.LIFE_META, {has_tdx: !!(keys().tdxId && keys().tdxSecret), has_claude: false}),
     refresh: async () => { clearCache(); return {}; },
+    weather: async q => {
+      const j = await wxRaw(((q.q || "Taipei") + "").trim() || "Taipei");
+      if (!j || !j.current_condition) throw new PhoneError("天氣網站這次沒給資料，等一下再試");
+      const d = parseWeather(j);
+      d.advice = clothing(toInt(d.feel), d.rain, toInt(d.uv));
+      try { d.hours = wxHourly(j); } catch (e) { d.hours = []; }
+      if (j.stale) d.stale = true;
+      return d;
+    },
   };
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
