@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.2";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.3";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -206,6 +206,17 @@
   const wxRaw = city => cached("wx:" + city, 600,
     () => getJson(`https://wttr.in/${encodeURIComponent(city)}?format=j1&lang=zh-tw`, {timeout: 20000}));
 
+  // ── 空氣品質（life.py 的 parse_aqi／aqi_level 照搬）──
+  const AQI_URL = "https://data.moenv.gov.tw/api/v2/aqx_p_432";
+  const MOENV_PUBLIC_KEY = "e8dd42e6-9b8b-43f8-991e-b3dee723a52d";   // 環境部公開的示範金鑰（電腦版也是用這把當預設）
+  const num = v => { const x = parseFloat(String(v == null ? "" : v).replace(/,/g, "").trim()); return isFinite(x) && /^\s*[-+]?[\d.,]/.test(String(v)) ? x : null; };
+  function aqiLv(v) {
+    if (v == null) return {name: "設備維護", col: "#888", tip: "測站暫時沒有資料。"};
+    const L = window.LIFE_META.aqi_levels || [];
+    const hit = L.find(x => v <= x[0]) || L[L.length - 1];
+    return {name: hit[1], col: hit[2], tip: hit[3]};
+  }
+
   // ── 各 API 的手機版（一個名稱一個函式：(網址參數, POST 內文) → 資料）。之後幾步一項一項補進來 ──
   const H = {
     meta: async () => Object.assign({}, window.LIFE_META, {has_tdx: !!(keys().tdxId && keys().tdxSecret), has_claude: false}),
@@ -218,6 +229,34 @@
       try { d.hours = wxHourly(j); } catch (e) { d.hours = []; }
       if (j.stale) d.stale = true;
       return d;
+    },
+    // 空氣品質：環境部各測站（設定有自己的金鑰就用自己的，沒有用環境部公開的示範金鑰）；抓不到前端會改問 aqi_om
+    aqi: async () => {
+      const data = await cached("aqi", 600, async () => {
+        const r = await http(`${AQI_URL}?api_key=${encodeURIComponent(keys().moenv || MOENV_PUBLIC_KEY)}&limit=1000&format=JSON`, {timeout: 30000});
+        if (r.body.slice(0, 200).includes("呼叫API的次數"))
+          throw new PhoneError("環境部 API 今天的呼叫次數用完了" + (keys().moenv ? "" : "（現在用的是大家共用的示範金鑰，可以到設定輸入自己的環境部金鑰）"));
+        if (r.status >= 400) throw new PhoneError(`環境部網站暫時有問題（HTTP ${r.status}），等一下再試`);
+        let j;
+        try { j = JSON.parse(r.body); } catch (e) { throw new PhoneError("環境部回的內容看不懂，等一下再試"); }
+        const out = ((j && j.records) || (Array.isArray(j) ? j : [])).map(x => ({
+          site: x.sitename || "", county: x.county || "", aqi: num(x.aqi), status: x.status || "", pollutant: x.pollutant || "",
+          pm25: num(x["pm2.5"]), pm10: num(x.pm10), o3: num(x.o3_8hr || x.o3), time: x.publishtime || "",
+          lat: num(x.latitude), lon: num(x.longitude)})).filter(x => x.site);
+        if (!out.length) throw new PhoneError("環境部 AQI 資料是空的，等一下再試");
+        return out;
+      });
+      return {time: data[0].time, sites: data.map(x => Object.assign({}, x, {lv: aqiLv(x.aqi)}))};
+    },
+    // 環境部抓不到時的估計值（Open-Meteo，有 CORS）
+    aqi_om: async q => {
+      const county = q.county || "臺南市", xy = (window.LIFE_META.county_xy || {})[county];
+      if (!xy) throw new PhoneError("沒有這個縣市");
+      const j = await cached("aqi_om:" + county, 600, () => getJson("https://air-quality-api.open-meteo.com/v1/air-quality?latitude=" +
+        `${xy[0]}&longitude=${xy[1]}&current=us_aqi,pm2_5,pm10,ozone&timezone=Asia%2FTaipei`));
+      const c = j.current || {};
+      const d = {aqi: num(c.us_aqi), pm25: num(c.pm2_5), pm10: num(c.pm10), time: c.time || ""};
+      return Object.assign(d, {county, lv: aqiLv(d.aqi)});
     },
   };
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
