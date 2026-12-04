@@ -1,4 +1,4 @@
-﻿/* 🧰 生活助手手機版（Fold8 手機程式，2026-12-04 起）：畫面整份照電腦版（app.js、money.js、fun.js、ui.js、ui.css、app.css 從
+/* 🧰 生活助手手機版（Fold8 手機程式，2026-12-04 起）：畫面整份照電腦版（app.js、money.js、fun.js、ui.js、ui.css、app.css 從
    E:\程式相關\網頁版-plain\web 複製，只在標「手機版」的地方改），這支檔案把「呼叫電腦 /api/xxx」換成手機自己查。
    - 載入順序：ui.js → meta.js → phone.js → app.js：在 app.js 拿 UI.api 之前換掉。
    - 金鑰（TDX、Gemini、氣象署、環境部）只存這支手機 localStorage「lifephone.keys」，不進 repo、不搬到電腦。
