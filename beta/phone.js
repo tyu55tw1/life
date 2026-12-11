@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.15";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.16";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -585,12 +585,12 @@
     return out;
   }
   const lottoKind = q => (LOTTO_URL[q.kind] ? q.kind : "大樂透");
+  const lottoRows = kind => cached("lotto:" + kind, 1800, async () => {
+    const r = await http(LOTTO_URL[kind] + "?indexpage=1", {timeout: 15000});
+    return r.status < 400 ? parseLotto(r.body, kind) : [];
+  });
   H.lotto_latest = async q => {
-    const kind = lottoKind(q);
-    const rows = await cached("lotto:" + kind, 1800, async () => {
-      const r = await http(LOTTO_URL[kind] + "?indexpage=1", {timeout: 15000});
-      return r.status < 400 ? parseLotto(r.body, kind) : [];
-    });
+    const kind = lottoKind(q), rows = await lottoRows(kind);
     if (!rows.length) throw new PhoneError("讀不到開獎資料,等一下再試");
     return {kind, rows: rows.slice(0, 12).map(r => ({date: r.d, nums: r.nums.map(Number), sp: r.sp && /^\d+$/.test(r.sp) ? +r.sp : null}))};
   };
@@ -612,6 +612,86 @@
       rows.push(Object.assign({}, d, {hit, sp_hit: sp, prize: name, amount: amt ? amt : (name ? "浮動" : 0)}));
     }
     return {kind, mine, second, rows};
+  };
+
+  // ── 樂透機率、選號（core.lotto_odds／lotto_wheel／generate_tickets／crowd_penalty／hot_second_zone 照搬，不用上網）──
+  const LOTTO_PRICE = {"大樂透": 50, "威力彩": 100, "今彩539": 50};
+  const LOTTO_RULE = {"大樂透": {sum: [115, 185], ac: 7, odds: [2, 3, 4]}, "威力彩": {sum: [85, 145], ac: 7, odds: [2, 3, 4]}, "今彩539": {sum: [75, 125], ac: 4, odds: [2, 3]}};
+  const comb = (n, k) => { if (k < 0 || k > n) return 0; let r = 1; for (let i = 1; i <= k; i++) r = r * (n - k + i) / i; return Math.round(r); };
+  function lottoOdds(kind) {
+    const rows = [];
+    if (kind === "大樂透") {   // 49 取 6＋1 個特別號
+      const n = 49, pk = 6, tot = comb(n, pk), rest = n - pk;
+      const p = (k, s) => s ? comb(pk, k) * (pk - k) * comb(rest, pk - k) / (tot * rest) : comb(pk, k) * comb(rest, pk - k) * (rest - (pk - k)) / (tot * rest);
+      for (const [name, cond, k, s] of [["頭獎", "中6", 6, false], ["貳獎", "中5 + 特別號", 5, true], ["參獎", "中5", 5, false], ["肆獎", "中4 + 特別號", 4, true],
+        ["伍獎", "中4", 4, false], ["陸獎", "中3 + 特別號", 3, true], ["柒獎", "中2 + 特別號", 2, true], ["普獎", "中3", 3, false]]) rows.push([name, cond, p(k, s)]);
+    } else if (kind === "威力彩") {   // 第一區 38 取 6、第二區 8 取 1
+      const p1 = k => comb(6, k) * comb(32, 6 - k) / comb(38, 6);
+      for (const [name, cond, k, m] of [["頭獎", "6 + 第二區", 6, 1], ["貳獎", "中6", 6, 0], ["參獎", "5 + 第二區", 5, 1], ["肆獎", "中5", 5, 0], ["伍獎", "4 + 第二區", 4, 1],
+        ["陸獎", "中4", 4, 0], ["柒獎", "3 + 第二區", 3, 1], ["捌獎", "2 + 第二區", 2, 1], ["玖獎", "中3", 3, 0], ["普獎", "1 + 第二區", 1, 1]]) rows.push([name, cond, p1(k) * (m ? 1 / 8 : 7 / 8)]);
+    } else {   // 今彩539：39 取 5
+      for (const [name, cond, k] of [["頭獎", "中5", 5], ["貳獎", "中4", 4], ["參獎", "中3", 3], ["肆獎", "中2", 2]]) rows.push([name, cond, comb(5, k) * comb(34, 5 - k) / comb(39, 5)]);
+    }
+    return {rows, any: rows.reduce((a, r) => a + r[2], 0), price: LOTTO_PRICE[kind]};
+  }
+  H.lotto_odds = async q => {
+    const kind = lottoKind(q), [maxN, pk] = LOTTO_PICK[kind];
+    const k = Math.max(pk, Math.min(pk + 8, Math.trunc(pf(q.k, pk + 2)))), o = lottoOdds(kind);
+    const combos = comb(k, pk), space = comb(maxN, pk) * (kind === "威力彩" ? 8 : 1);
+    return {kind, price: o.price, any: o.any, rows: o.rows.map(([name, cond, p]) => ({name, cond, p})), k,
+      wheel: {combos, cost: combos * LOTTO_PRICE[kind], p: combos / space}, fixed: LOTTO_FIXED[kind] || {}};
+  };
+  const isPrime = n => { if (n < 2) return false; for (let i = 2; i <= Math.floor(Math.sqrt(n)); i++) if (n % i === 0) return false; return true; };
+  const calcAc = c => { const d = new Set(); for (let i = 0; i < c.length; i++) for (let j = i + 1; j < c.length; j++) d.add(Math.abs(c[i] - c[j])); return d.size - (c.length - 1); };
+  function crowdPenalty(c) {   // 越「大眾化」（很多人會選同一組 → 中了要分獎）分數越高
+    let pen = 0, run = 1, best = 1;
+    if (c.every(n => n <= 31)) pen++;                     // 全是生日號碼
+    if (c.filter(n => n <= 12).length >= 3) pen++;        // 月份號碼太多
+    for (let i = 1; i < c.length; i++) { run = c[i] - c[i - 1] === 1 ? run + 1 : 1; best = Math.max(best, run); }
+    if (best >= 3) pen++;                                 // 連續三碼以上
+    const s = new Set(c);
+    if (c.some(a => c.some(b => b > a && [0, 1, 2, 3].every(i => s.has(a + (b - a) * i))))) pen++;   // 等差數列（投注單上的直線）
+    const tails = {};
+    for (const n of c) tails[n % 10] = (tails[n % 10] || 0) + 1;
+    if (Math.max(...Object.values(tails)) >= 3) pen++;    // 三個以上同尾數
+    return pen;
+  }
+  function genTickets(kind, count, mode) {
+    const [maxN, pick] = LOTTO_PICK[kind], rule = LOTTO_RULE[kind], out = [], seen = new Set();
+    const primes = new Set([...Array(maxN).keys()].map(i => i + 1).filter(isPrime));
+    for (let t = 0; out.length < count && t < 150000; t++) {
+      const pool = [...Array(maxN).keys()].map(i => i + 1), combo = [];
+      for (let i = 0; i < pick; i++) combo.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+      combo.sort((a, b) => a - b);
+      const s = combo.reduce((a, b) => a + b, 0), ac = calcAc(combo);
+      if (mode === "anti" && crowdPenalty(combo) > 0) continue;
+      if (mode === "structure") {
+        if (s < rule.sum[0] || s > rule.sum[1] || ac < rule.ac) continue;
+        if (!rule.odds.includes(combo.filter(n => n % 2).length)) continue;
+        if (combo.slice(1).filter((b, i) => b - combo[i] === 1).length > 1) continue;
+        const np = combo.filter(n => primes.has(n)).length;
+        if (np < 1 || np > 3 || new Set(combo.map(n => Math.floor(n / 10))).size < 3) continue;
+      }
+      const key = combo.join(",");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({nums: combo, ac, sum: s});
+    }
+    return out;
+  }
+  H.lotto_gen = async q => {
+    const kind = lottoKind(q), n = Math.max(1, Math.min(10, Math.trunc(pf(q.n, 5))));
+    const mode = ["anti", "random", "structure"].includes(q.mode) ? q.mode : "anti";
+    let z = null;
+    if (kind === "威力彩" && q.hot) {   // 第二區用近 20 期最常開的（查不到就隨機）
+      try {
+        const cnt = new Map();
+        for (const r of (await lottoRows(kind)).slice(0, 20)) { const v = /^\d+$/.test(r.sp || "") ? +r.sp : 0; if (v >= 1 && v <= 8) cnt.set(v, (cnt.get(v) || 0) + 1); }
+        for (const [v, c] of cnt) if (z === null || c > cnt.get(z)) z = v;
+      } catch (e) { z = null; }
+    }
+    return {kind, price: LOTTO_PRICE[kind], rows: genTickets(kind, n, mode).map(t => ({nums: t.nums, sum: t.sum, ac: t.ac,
+      odd: t.nums.filter(x => x % 2).length, second: kind === "威力彩" ? (z || 1 + Math.floor(Math.random() * 8)) : null}))};
   };
   // ── 停班停課、颱風、警特報、地震（同電腦版 api_alerts／life.py；四個網站都沒有 CORS → 外殼代查；哪個抓不到那一項就是 null）──
   const CWA = "https://www.cwa.gov.tw";
