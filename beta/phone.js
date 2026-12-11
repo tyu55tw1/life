@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.14";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.15";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -533,6 +533,86 @@
     if (!j.rates || !Object.keys(j.rates).length) throw new PhoneError("匯率資料是空的，等一下再試");
     return {rates: j.rates, date: j.date || "", got: Date.now() / 1000};
   }, {persist: true});
+
+  // ── 發票對獎號碼（core.parse_invoice_rss／claim_window，財政部 RSS，外殼代查，6 小時）──
+  const INVOICE_RSS = "https://invoice.etax.nat.gov.tw/invoice.xml";
+  const splitNums = (s, w) => String(s || "").split(/[^0-9]+/).filter(t => t.length === w);
+  function claimWindow(roc, mEnd) {   // 領獎期間：開獎次月 6 日起，到第 3 個月 5 日
+    let y = roc + 1911, m = mEnd + 2;
+    y += Math.floor((m - 1) / 12); m = (m - 1) % 12 + 1;
+    let y2 = y, m2 = m + 3;
+    y2 += Math.floor((m2 - 1) / 12); m2 = (m2 - 1) % 12 + 1;
+    const z = n => String(n).padStart(2, "0");
+    return [`${y}-${z(m)}-06`, `${y2}-${z(m2)}-05`];
+  }
+  const rssText = (block, tag) => { const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(block); if (!m) return "";
+    const c = /^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/.exec(m[1]); return (c ? c[1] : xmlUn(m[1])).trim(); };
+  H.invoice = async () => cached("invoice", 6 * 3600, async () => {
+    const r = await http(INVOICE_RSS, {timeout: 15000});
+    if (r.status >= 400) throw new PhoneError(`財政部網站暫時有問題（HTTP ${r.status}），等一下再試`);
+    const out = [];
+    for (const item of r.body.match(/<item>[\s\S]*?<\/item>/g) || []) {
+      const title = rssText(item, "title"), tm = /(\d{2,3})\s*年\s*(\d{1,2})\s*[~～\-－]\s*(\d{1,2})\s*月/.exec(title);
+      const text = unHtml(rssText(item, "description")).replace(/<[^>]+>/g, " ");
+      const sp = /特別獎[:：]\s*(\d{8})/.exec(text), gr = /(?<!別)特獎[:：]\s*(\d{8})/.exec(text);
+      const fi = /頭獎[:：]\s*([\d、，,\s]+)/.exec(text), ex = /增開六獎[:：]\s*([\d、，,\s]+)/.exec(text);
+      if (!(tm && sp && gr && fi)) continue;
+      const roc = +tm[1], mEnd = +tm[3], [start, end] = claimWindow(roc, mEnd);
+      out.push({title: `${roc}年 ${String(+tm[2]).padStart(2, "0")}~${String(mEnd).padStart(2, "0")}月`, roc, m_end: mEnd, special: [sp[1]], grand: [gr[1]],
+        first: splitNums(fi[1], 8), extra: ex ? splitNums(ex[1], 3) : [], claim_start: start, claim_end: end});
+    }
+    if (!out.length) throw new PhoneError("讀取到財政部網站,但解析不到中獎號碼");
+    return out;
+  }, {persist: true});
+
+  // ── 樂透開獎、對獎（core.fetch_lotto_history(kind, 1)／_parse_lotto_page＋api.api_lotto_latest／check／_lotto_prize）──
+  // pilio 整理的開獎頁（big5，只需要數字所以編碼不影響；外殼代查，30 分鐘）
+  const LOTTO_URL = {"大樂透": "https://www.pilio.idv.tw/ltobig/list.asp", "威力彩": "https://www.pilio.idv.tw/lto/list.asp", "今彩539": "https://www.pilio.idv.tw/lto539/list.asp"};
+  const LOTTO_PICK = {"大樂透": [49, 6], "威力彩": [38, 6], "今彩539": [39, 5]};
+  const LOTTO_FIXED = {"今彩539": {"頭獎": 8000000, "貳獎": 20000, "參獎": 300, "肆獎": 50}, "大樂透": {"伍獎": 2000, "陸獎": 1000, "柒獎": 400, "普獎": 400},
+    "威力彩": {"參獎": 150000, "肆獎": 20000, "伍獎": 4000, "陸獎": 800, "柒獎": 400, "捌獎": 200, "玖獎": 100, "普獎": 100}};
+  function parseLotto(text, kind) {
+    const txt = text.replace(/<[^>]+>/g, " "), minN = kind === "今彩539" ? 5 : 7, ms = [];
+    for (const m of txt.matchAll(/(\d{2}\/\d{2})\s+(\d{2})/g)) ms.push({d: `20${m[2]}/${m[1]}`, s: m.index + m[0].length});
+    for (const m of txt.matchAll(/(\d{4}\/\d{2}\/\d{2})/g)) ms.push({d: m[1], s: m.index + m[0].length});
+    ms.sort((a, b) => a.s - b.s);
+    const out = [];
+    ms.forEach((m, i) => {
+      // Python 的 \b 把中文也當字元，JS 要用 Unicode 版才會一樣
+      const nums = txt.slice(m.s, i < ms.length - 1 ? ms[i + 1].s : txt.length).match(/(?<![\p{L}\p{N}_])\d{2}(?![\p{L}\p{N}_])/gu) || [];
+      if (nums.length >= minN) out.push(kind === "今彩539" ? {d: m.d, nums: nums.slice(0, 5), sp: null} : {d: m.d, nums: nums.slice(0, 6), sp: nums[6]});
+    });
+    return out;
+  }
+  const lottoKind = q => (LOTTO_URL[q.kind] ? q.kind : "大樂透");
+  H.lotto_latest = async q => {
+    const kind = lottoKind(q);
+    const rows = await cached("lotto:" + kind, 1800, async () => {
+      const r = await http(LOTTO_URL[kind] + "?indexpage=1", {timeout: 15000});
+      return r.status < 400 ? parseLotto(r.body, kind) : [];
+    });
+    if (!rows.length) throw new PhoneError("讀不到開獎資料,等一下再試");
+    return {kind, rows: rows.slice(0, 12).map(r => ({date: r.d, nums: r.nums.map(Number), sp: r.sp && /^\d+$/.test(r.sp) ? +r.sp : null}))};
+  };
+  function lottoPrize(kind, hits, sp) {
+    if (kind === "今彩539") return {5: "頭獎", 4: "貳獎", 3: "參獎", 2: "肆獎"}[hits] || "";
+    const k = `${hits},${sp ? 1 : 0}`;
+    if (kind === "大樂透") return {"6,0": "頭獎", "6,1": "頭獎", "5,1": "貳獎", "5,0": "參獎", "4,1": "肆獎", "4,0": "伍獎", "3,1": "陸獎", "2,1": "柒獎", "3,0": "普獎"}[k] || "";
+    return {"6,1": "頭獎", "6,0": "貳獎", "5,1": "參獎", "5,0": "肆獎", "4,1": "伍獎", "4,0": "陸獎", "3,1": "柒獎", "2,1": "捌獎", "3,0": "玖獎", "1,1": "普獎"}[k] || "";
+  }
+  H.lotto_check = async q => {
+    const kind = lottoKind(q), [maxN, pick] = LOTTO_PICK[kind];
+    const mine = [...new Set(String(q.nums || "").split(",").filter(x => /^\d+$/.test(x)).map(Number).filter(n => n >= 1 && n <= maxN))].sort((a, b) => a - b);
+    if (mine.length !== pick) throw new PhoneError(`${kind}要選 ${pick} 個號碼`);
+    const second = Math.trunc(pf(q.second, 0)), rows = [];
+    for (const d of (await H.lotto_latest({kind})).rows) {
+      const hit = d.nums.filter(n => mine.includes(n)).sort((a, b) => a - b);
+      const sp = kind === "威力彩" ? second === d.sp : kind === "大樂透" ? mine.includes(d.sp) : false;
+      const name = lottoPrize(kind, hit.length, sp), amt = name ? (LOTTO_FIXED[kind] || {})[name] : null;
+      rows.push(Object.assign({}, d, {hit, sp_hit: sp, prize: name, amount: amt ? amt : (name ? "浮動" : 0)}));
+    }
+    return {kind, mine, second, rows};
+  };
   // ── 停班停課、颱風、警特報、地震（同電腦版 api_alerts／life.py；四個網站都沒有 CORS → 外殼代查；哪個抓不到那一項就是 null）──
   const CWA = "https://www.cwa.gov.tw";
   const WARN_JS = CWA + "/Data/js/warn/Warning_Content.js", EQ_LIST = CWA + "/V8/C/E/MOD/EQ_ROW.html";
