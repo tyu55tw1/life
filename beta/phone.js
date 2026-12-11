@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.11";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.12";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -922,6 +922,121 @@
     const rows = part.map(s => { const v = (live[s.id] || {}).speed ?? -1; return {a: s.start, b: s.end, speed: v, limit: s.limit, col: speedColor(v, s.limit)}; });
     return {min: tr.min, km: tr.km, speed: tr.speed, slow: tr.slow, rows, live: Object.keys(live).length > 0,
       events: evs.slice(0, 12).map(x => Object.assign({}, x, {hot: hot(x)})), time: twClock().hm};
+  };
+
+  // ── 停車（第 2 步，12/11）：api.api_parking／_parking_tdx／tdx_parks／tdx_park_spaces／tdx_park_avail＋life.parse_parking_desc／avail 照搬 ──
+  // 台北市：台北市政府交通局公開檔（沒有 CORS → 外殼代查；清單一天、剩餘 60 秒）。其他縣市：TDX（清單、格數一天存手機，剩餘 90 秒）
+  const PARK_DESC_URL = "https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_alldesc.json";
+  const PARK_AVAIL_URL = "https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_allavailable.json";
+  const TDX_CITY = {"臺北市": "Taipei", "新北市": "NewTaipei", "桃園市": "Taoyuan", "臺中市": "Taichung", "臺南市": "Tainan", "高雄市": "Kaohsiung",
+    "基隆市": "Keelung", "新竹市": "Hsinchu", "新竹縣": "HsinchuCounty", "苗栗縣": "MiaoliCounty", "彰化縣": "ChanghuaCounty", "南投縣": "NantouCounty",
+    "雲林縣": "YunlinCounty", "嘉義市": "Chiayi", "嘉義縣": "ChiayiCounty", "屏東縣": "PingtungCounty", "宜蘭縣": "YilanCounty",
+    "花蓮縣": "HualienCounty", "臺東縣": "TaitungCounty", "金門縣": "KinmenCounty", "澎湖縣": "PenghuCounty", "連江縣": "LienchiangCounty"};
+  const PARK_MOTOR = new Set([2, 3]), PARK_SKIP = new Set([4, 5, 6]);   // TDX SpaceType：2 機車、3 重機；4～6 腳踏車、大客車、大貨車不算汽車格
+  const pf = (v, d = null) => { const x = parseFloat(String(v ?? "").replace(/,/g, "").trim()); return isFinite(x) ? x : d; };   // life._f
+  const tdxZh = x => x && typeof x === "object" ? String(x.Zh_tw || "").replace(/臺/g, "台") : String(x || "");
+  async function bodyJson(url, opt) {
+    const r = await http(url, opt);
+    if (r.status >= 400) throw new PhoneError(`停車資料網站暫時有問題（HTTP ${r.status}），等一下再試`);
+    try { return JSON.parse(r.body.replace(/^﻿/, "")); } catch (e) { throw new PhoneError("停車資料看不懂，等一下再試"); }
+  }
+  const tpeParks = () => cached("park_tpe", 86400, async () => (((await bodyJson(PARK_DESC_URL, {timeout: 40000})).data || {}).park || []).map(p => {
+    let lat = null, lon = null;
+    for (const e of ((p.EntranceCoord || {}).EntrancecoordInfo || [])) { lat = pf(e.Xcod); lon = pf(e.Ycod); if (lat && lon) break; }   // X＝緯度、Y＝經度
+    if (!(lat && lat > 21 && lat < 27 && lon && lon > 118 && lon < 123)) lat = lon = null;
+    return {id: p.id || "", area: p.area || "", name: p.name || "", address: p.address || "", tel: p.tel || "", pay: p.payex || "", hours: p.serviceTime || "",
+      type: p.type2 || "", total_car: Math.trunc(pf(p.totalcar, 0)), total_motor: Math.trunc(pf(p.totalmotor, 0)), ev: Math.trunc(pf(p.ChargingStation, 0)), lat, lon};
+  }));
+  const tpeAvail = force => cached("park_tpe_av", 60, async () => {
+    const d = (await bodyJson(PARK_AVAIL_URL, {timeout: 20000})).data || {}, av = {};
+    for (const p of d.park || []) { const c = pf(p.availablecar, -9), m = pf(p.availablemotor, -9); av[p.id || ""] = [c >= 0 ? Math.trunc(c) : null, m >= 0 ? Math.trunc(m) : null]; }
+    const upd = d.UPDATETIME || "", m = /(\d{2}:\d{2}):\d{2}/.exec(upd);
+    return {av, upd: m ? m[1] : upd};
+  }, {force});
+  const tdxList = async (path, key) => { const d = await tdx(path + "?$format=JSON"); return (d && !Array.isArray(d) ? d[key] : d) || []; };
+  const tdxParks = city => cached("park_tdx:" + city, 86400, async () => (await tdxList(`v1/Parking/OffStreet/CarPark/City/${city}`, "CarParks")).map(x => {
+    const pos = x.CarParkPosition || {};
+    const addr = x.Address && typeof x.Address === "object" ? tdxZh(x.Address) : String(x.Address || "").replace(/臺/g, "台");
+    return {id: x.CarParkID, name: tdxZh(x.CarParkName), address: addr, area: "", pay: String(x.FareDescription || ""), desc: String(x.Description || ""),
+      lat: pos.PositionLat ?? null, lon: pos.PositionLon ?? null, ev: !!x.EVRechargingAvailable, live: !!x.LiveOccuppancyAvailable, tel: "", hours: ""};
+  }), {persist: true});
+  const spaceSum = ss => ss.reduce((a, s) => a + (parseInt(s.NumberOfSpaces, 10) || 0), 0);
+  const tdxSpaces = city => cached("park_sp:" + city, 86400, async () => {
+    const out = {};
+    for (const x of await tdxList(`v1/Parking/OffStreet/ParkingSpace/City/${city}`, "ParkingSpaces")) {
+      const ss = x.Spaces || [];
+      out[x.CarParkID] = [spaceSum(ss.filter(s => !PARK_MOTOR.has(s.SpaceType) && !PARK_SKIP.has(s.SpaceType))), spaceSum(ss.filter(s => PARK_MOTOR.has(s.SpaceType)))];
+    }
+    return out;
+  }, {persist: true});
+  const tdxAvail = (city, force) => cached("park_av:" + city, 90, async () => {
+    const av = {};
+    let upd = "";
+    for (const x of await tdxList(`v1/Parking/OffStreet/ParkingAvailability/City/${city}`, "ParkingAvailabilities")) {
+      const al = x.Availabilities || [];
+      if (x.ServiceStatus != null && x.ServiceStatus !== 1) continue;
+      if (al.length) {
+        const car = al.filter(s => !PARK_MOTOR.has(s.SpaceType) && !PARK_SKIP.has(s.SpaceType)), mot = al.filter(s => PARK_MOTOR.has(s.SpaceType));
+        const f = (ss, k) => ss.length ? ss.reduce((a, s) => a + Math.max(0, parseInt(s[k], 10) || 0), 0) : null;
+        av[x.CarParkID] = [f(car, "AvailableSpaces"), f(mot, "AvailableSpaces"), f(car, "NumberOfSpaces"), f(mot, "NumberOfSpaces")];
+      } else if (x.AvailableSpaces != null && parseInt(x.AvailableSpaces, 10) >= 0) av[x.CarParkID] = [parseInt(x.AvailableSpaces, 10), null, parseInt(x.TotalSpaces, 10) || 0, null];
+      const t = String(x.DataCollectTime || "");
+      if (t > upd) upd = t;
+    }
+    return {av, upd: upd.slice(11, 16)};
+  }, {force});
+  function descTotal(desc, motor) {   // 沒有格數資料時，從說明文字找「小型車28格」「機車 120 格」
+    const m = (motor ? /(機車)\D{0,4}(\d+)\s*格/ : /(機車|小型車|汽車)\D{0,4}(\d+)\s*格/).exec(desc);
+    return m && (motor || m[1] !== "機車") ? +m[2] : 0;
+  }
+  const PARK_KEYS = ["name", "area", "address", "tel", "pay", "hours", "ev", "lat", "lon"];
+  const pick = (p, ks) => { const o = {}; for (const k of ks) o[k] = p[k]; return o; };
+  function parkSort(rows, lat) {   // 附近 5 公里內有就照距離，不然照空位多到少
+    const near = lat != null && rows.some(r => r.dist != null && r.dist <= 5);
+    return {near, rows: near ? rows.filter(r => r.dist != null).sort((a, b) => a.dist - b.dist) : rows.sort((a, b) => (b.avail ?? -1) - (a.avail ?? -1))};
+  }
+  H.parking = async q => {
+    const county = (q.county || "臺北市").replace(/台/g, "臺");
+    if (!TDX_CITY[county]) throw new PhoneError("沒有這個縣市");
+    const lat = pf(q.lat), lon = pf(q.lon), kw = String(q.q || "").trim(), ki = q.kind === "motor" ? 1 : 0, area = q.area || "", force = !!q.refresh;
+    const rows = [];
+    if (county !== "臺北市") {
+      const k = keys();
+      if (!k.tdxId || !k.tdxSecret) throw new PhoneError("沒有 TDX 金鑰,只能查台北市");
+      const city = TDX_CITY[county];
+      const [parks, sp, avr] = await Promise.all([tdxParks(city), within(tdxSpaces(city), 40000), within(tdxAvail(city, force), 40000)]);
+      const kwt = kw.replace(/臺/g, "台"), towns = ((window.LIFE_META.towns || {})[county] || []).filter(t => t.length >= 2);
+      for (const p of parks) {   // 行政區：地址裡有這個縣市的哪一區（地址常省略「區」字，例如「前鎮」）
+        if (p.area_ok) continue;
+        const a = p.address.replace(/台/g, "臺");
+        p.area = towns.find(t => a.includes(t)) || towns.find(t => a.includes(t.slice(0, -1)) && t.length >= 3) || "";
+        p.area_ok = true;
+      }
+      const spaces = sp || {}, avail = (avr && avr.av) || {};
+      for (const p of parks) {
+        if ((area && p.area !== area) || (kwt && !p.name.includes(kwt) && !p.address.includes(kwt))) continue;
+        const a = avail[p.id];
+        const total = (a && a[2 + ki] ? a[2 + ki] : 0) || (spaces[p.id] || [0, 0])[ki] || descTotal(p.desc, ki);
+        const left = a ? a[ki] : null;
+        if (total <= 0 && left == null) continue;
+        const dist = lat != null && p.lat ? haversine(lat, lon, p.lat, p.lon) : null;
+        rows.push(Object.assign(pick(p, PARK_KEYS), {avail: left, total: Math.max(total, left || 0), dist}));
+      }
+      const s = parkSort(rows, lat);
+      return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: avr ? avr.upd : "", near: s.near, areas: [...new Set(parks.map(p => p.area).filter(Boolean))].sort(),
+        county, live: !!(avr && Object.keys(avr.av).length), src: "交通部 TDX 運輸資料流通服務"};
+    }
+    const [desc, avr] = await Promise.all([tpeParks(), within(tpeAvail(force), 25000)]);
+    const avail = (avr && avr.av) || {};
+    for (const p of desc) {
+      const total = ki === 0 ? p.total_car : p.total_motor;
+      if (total <= 0 || (area && p.area !== area) || (kw && !p.name.includes(kw) && !p.address.includes(kw))) continue;
+      const dist = lat != null && p.lat ? haversine(lat, lon, p.lat, p.lon) : null;
+      rows.push(Object.assign(pick(p, PARK_KEYS), {avail: (avail[p.id] || [null, null])[ki], total, dist}));
+    }
+    const s = parkSort(rows, lat);
+    return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: avr ? avr.upd : "", near: s.near, areas: [...new Set(desc.map(p => p.area).filter(Boolean))].sort(),
+      county, live: Object.keys(avail).length > 0, src: "臺北市政府交通局"};
   };
 
   function clampDay(y, m, d) {
