@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.9";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.10";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -732,21 +732,97 @@
     }
     return null;
   }
-  async function garbageNext(p, now, city) {
-    const today = now.day, stop = new Set();
+  const garbageNext = async (p, now, city) => nextText(p, now, await stopDays(city, now.day));
+
+  // ── 垃圾車（第 2 步，12/11）：api.api_garbage／api_garbage_route＋daily.near_points／days_text／parse_trucks 照搬 ──
+  // 清運點：台南原始資料是 27.8 MB 的網頁 → GitHub Actions 每週一整理成精簡檔放 Pages（tools/garbage.py），手機直接 fetch（Pages 有 CORS）
+  // 路上的垃圾車（新北、台中）：即時資料，外殼代查，60 秒
+  const GDATA = "https://tyu55tw1.github.io/life/data/garbage/";
+  const GFILE = {"臺南市": "tainan", "臺北市": "taipei", "新北市": "ntpc"};
+  const TRUCK_URL = {"新北市": "https://data.ntpc.gov.tw/api/datasets/28AB4122-60E1-4065-98E5-ABCCB69AACA6/json?size=1000",
+    "臺中市": "https://newdatacenter.taichung.gov.tw/api/v1/no-auth/resource.download?rid=c923ad20-2ec6-43b9-b3ab-54527e99f7bc"};
+  const dayList = s => s == null ? null : String(s).split("").map(Number);
+  async function garbagePts(city) {
+    return cached("gpts:" + city, 86400, async () => {
+      let r;
+      try { r = await fetch(GDATA + GFILE[city] + ".json"); } catch (e) { throw new PhoneError("垃圾車資料連不上（手機有沒有網路？）"); }
+      if (!r.ok) throw new PhoneError(`垃圾車資料暫時抓不到（HTTP ${r.status}），等一下再試`);
+      const j = await r.json(), F = j.fields || [];
+      return (j.rows || []).map(x => {
+        const o = {};
+        F.forEach((k, i) => { o[k] = x[i]; });
+        return {area: o.area || "", village: o.village || "", route: o.route || "", order: o.order || 0, name: o.name || "", time: o.time || "",
+          lat: o.lat, lon: o.lon, garbage: dayList(o.g) || [], recycle: dayList(o.r) || [], food: dayList(o.f), memo: o.memo || ""};
+      });
+    });
+  }
+  const daysText = d => { d = [...(d || [])].sort(); return d.length === 7 ? "每天" : d.length ? d.map(i => WDN[i]).join("、") : "—"; };
+  async function stopDays(city, today) {   // daily.garbage_stop_days：宣布「停止上班」那天垃圾車停收（只停課不算）
+    const stop = new Set();
     const cl = city ? await within(cached("al_cl", 300, closures), 8000) : null;
     for (const [name, text] of (cl && cl.rows) || []) {
       if (name.replace(/台/g, "臺") !== city.replace(/台/g, "臺")) continue;
       if (text.includes("今天停止上班")) stop.add(today);
       if (text.includes("明天停止上班")) stop.add(addDays(today, 1));
     }
-    const nv = nextVisit(p, now, stop), n = nv ? dayDiff(nv[0], today) : null, gdays = new Set(p.garbage && p.garbage.length ? p.garbage : [0, 1, 2, 3, 4, 5, 6]);
+    return stop;
+  }
+  function nextText(p, now, stop) {   // api.garbage_next（停收日先算好傳進來）
+    const today = now.day, nv = nextVisit(p, now, stop), n = nv ? dayDiff(nv[0], today) : null, gdays = new Set(p.garbage && p.garbage.length ? p.garbage : [0, 1, 2, 3, 4, 5, 6]);
     const dd = nv && new Date(Date.parse(nv[0]));
     const when = !nv ? "—" : `${n === 0 ? "今天" : n === 1 ? "明天" : n === 2 ? "後天" : `${dd.getUTCMonth() + 1}/${dd.getUTCDate()}(${WDN[wdOf(nv[0])]})`} ${nv[1]}`;
     const gToday = gdays.has(wdOf(today)), tomorrow = addDays(today, 1);
     return {name: p.name || "", when, today: stop.has(today) && gToday ? "stop" : gToday ? "yes" : "no", recycle: (p.recycle || []).includes(wdOf(today)),
       tomorrow_stop: stop.has(tomorrow) && gdays.has(wdOf(tomorrow))};
   }
+  function parseTrucks(city, rows) {
+    const out = [];
+    for (const x of Array.isArray(rows) ? rows : []) {
+      let lat, lon, m;
+      if (city === "臺中市") { lat = parseFloat(x.Y); lon = parseFloat(x.X); m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)$/.exec(x.time || ""); }
+      else { lat = parseFloat(x.latitude); lon = parseFloat(x.longitude); m = /^(\d{4})\/(\d\d)\/(\d\d) (\d\d):(\d\d):(\d\d)$/.exec(x.time || ""); }
+      if (!isFinite(lat) || !isFinite(lon) || !m) continue;
+      out.push({car: x.car || "", line: x.lineid || "", where: x.location || "", lat, lon, t: Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])});
+    }
+    return out;
+  }
+  H.garbage = async q => {
+    const city = q.city || "臺南市", lat = parseFloat(q.lat), lon = parseFloat(q.lon);
+    if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) throw new PhoneError("沒有位置:請按「用我的位置」或到設定把「家」設好");
+    const radius = Math.max(100, Math.min(2000, parseInt(parseFloat(q.r || 500), 10) || 500)), now = twClock();
+    const out = {city, points: null, trucks: null, stop_today: false, stop_tomorrow: false};
+    const stop = await stopDays(city, now.day);
+    out.stop_today = stop.has(now.day); out.stop_tomorrow = stop.has(addDays(now.day, 1));
+    if (GFILE[city]) {
+      const near = [];
+      for (const p of await garbagePts(city)) {
+        if (Math.abs(p.lat - lat) > 0.05 || Math.abs(p.lon - lon) > 0.05) continue;
+        const d = haversine(lat, lon, p.lat, p.lon);
+        if (d <= radius / 1000) near.push(Object.assign({}, p, {dist: d}));
+      }
+      near.sort((a, b) => a.dist - b.dist);
+      out.points = near.slice(0, 40).map(p => Object.assign(p, {next: nextText(p, now, stop), days_g: daysText(p.garbage),
+        days_r: daysText(p.recycle), days_f: p.food && p.food.length ? daysText(p.food) : ""}));
+    }
+    if (TRUCK_URL[city]) {
+      const rows = await within(cached("truck:" + city, 60, async () => parseTrucks(city, await getJson(TRUCK_URL[city], {timeout: 30000}))), 30000);
+      const tw = Date.now() + 8 * 3600000, z = n => String(n).padStart(2, "0");
+      out.trucks = rows === null ? [] : rows.filter(t => tw - t.t <= 30 * 60000).map(t => Object.assign({}, t, {dist: haversine(lat, lon, t.lat, t.lon)}))
+        .sort((a, b) => a.dist - b.dist).filter(t => t.dist <= 3).slice(0, 15)
+        .map(t => { const d = new Date(t.t); return {car: t.car, line: t.line, where: t.where, lat: t.lat, lon: t.lon, time: `${z(d.getUTCHours())}:${z(d.getUTCMinutes())}`, dist: t.dist}; });
+    }
+    return out;
+  };
+  H.garbage_route = async q => {
+    const city = q.city || "臺南市", route = q.route || "";
+    if (!GFILE[city] || !route) throw new PhoneError("沒有這條路線");
+    const now = twClock();
+    const rows = (await garbagePts(city)).filter(p => p.route === route)
+      .sort((a, b) => ((a.time || "99") < (b.time || "99") ? -1 : (a.time || "99") > (b.time || "99") ? 1 : (a.order || 0) - (b.order || 0)));
+    return {route, city, now: now.hm, points: rows.slice(0, 200).map(p => ({name: p.name, time: p.time, area: p.area, village: p.village, lat: p.lat, lon: p.lon})),
+      days_g: rows.length ? daysText(rows[0].garbage) : "", days_r: rows.length ? daysText(rows[0].recycle) : ""};
+  };
+
   function clampDay(y, m, d) {
     const last = new Date(Date.UTC(y, m, 0)).getUTCDate(), z = n => String(n).padStart(2, "0");
     return `${y}-${z(m)}-${z(Math.min(Math.max(parseInt(d || 1, 10) || 1, 1), last))}`;
