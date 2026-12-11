@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.10";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.11";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -821,6 +821,107 @@
       .sort((a, b) => ((a.time || "99") < (b.time || "99") ? -1 : (a.time || "99") > (b.time || "99") ? 1 : (a.order || 0) - (b.order || 0)));
     return {route, city, now: now.hm, points: rows.slice(0, 200).map(p => ({name: p.name, time: p.time, area: p.area, village: p.village, lat: p.lat, lon: p.lon})),
       days_g: rows.length ? daysText(rows[0].garbage) : "", days_r: rows.length ? daysText(rows[0].recycle) : ""};
+  };
+
+  // ── 國道（第 2 步，12/11）：daily.parse_sections／parse_live／parse_events／route_sections／trip／speed_color＋api.api_fw_roads／api_fw 照搬 ──
+  // 高公局 1968 公開檔（免金鑰、沒有 CORS → 外殼代查）。路段清單一天（存手機）、即時 60 秒。XML 用正規式拆（測試環境沒有 DOMParser）
+  const FREEWAY = "https://tisvcloud.freeway.gov.tw/history/motc20/";
+  const FW_DIR = {N: "北向", S: "南向", E: "東向", W: "西向"};
+  const CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10};
+  const xmlUn = s => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  function xt(block, path, dflt = "") {   // ElementTree 的 find(path).text.strip()
+    let cur = block;
+    for (const tag of path.split("/")) {
+      const m = new RegExp(`<${tag}(?:\\s[^>]*)?(?:/>|>([\\s\\S]*?)</${tag}>)`).exec(cur || "");
+      if (!m) return dflt;
+      cur = m[1] || "";
+    }
+    return xmlUn(cur).trim() || dflt;
+  }
+  const xblocks = (xml, tag) => xml.match(new RegExp(`<${tag}>[\\s\\S]*?</${tag}>`, "g")) || [];
+  const fwKm = s => { const m = /^\s*(\d+)K\+?(\d+)?/.exec(String(s || "")); return m ? +m[1] + (+(m[2] || 0)) / 1000 : 0; };
+  function roadKey(name) {   // 「國道一號」→ 國道1號
+    const s = String(name || "").trim(), m = /^國道([一二三四五六七八九十]+)(.*)$/.exec(s);
+    if (!m) return s;
+    const n = m[1], v = n.startsWith("十") && n.length > 1 ? 10 + (CN_NUM[n.slice(1)] || 0) : (CN_NUM[n] || 0);
+    return `國道${v}${m[2]}`;
+  }
+  async function fwText(f) {
+    const r = await http(FREEWAY + f, {timeout: 30000});
+    if (r.status >= 400) throw new PhoneError(`高公局路況網站暫時有問題（HTTP ${r.status}），等一下再試`);
+    return r.body;
+  }
+  const fwStatic = () => cached("fw_sec", 86400, async () => {
+    const out = {};
+    for (const s of xblocks(await fwText("Section.xml"), "Section")) {
+      const id = xt(s, "SectionID");
+      if (!id) continue;
+      out[id] = {id, name: xt(s, "SectionName"), road: roadKey(xt(s, "RoadName")), dir: xt(s, "RoadDirection"), start: xt(s, "RoadSection/Start"),
+        end: xt(s, "RoadSection/End"), km0: fwKm(xt(s, "SectionMile/StartKM")), km1: fwKm(xt(s, "SectionMile/EndKM")),
+        length: parseFloat(xt(s, "SectionLength", "0")) || 0, limit: parseInt(xt(s, "SpeedLimit", "0"), 10) || 0};
+    }
+    if (!Object.keys(out).length) throw new PhoneError("高公局路段資料是空的，等一下再試");
+    return out;
+  }, {persist: true});
+  const fwLive = force => cached("fw_live", 60, async () => {
+    const [lt, ev] = await Promise.all([fwText("LiveTraffic.xml"), fwText("LiveEvents.xml")]);
+    const live = {};
+    for (const x of xblocks(lt, "LiveTraffic")) {
+      const sp = parseInt(xt(x, "TravelSpeed", "-1"), 10), tm = parseInt(xt(x, "TravelTime", "-1"), 10);
+      if (isNaN(sp) || isNaN(tm)) continue;
+      live[xt(x, "SectionID")] = {speed: sp, time: tm, level: xt(x, "CongestionLevel")};
+    }
+    const events = xblocks(ev, "LiveEvent").map(e => {
+      const fe = (/<FreeExpressHighway>[\s\S]*?<\/FreeExpressHighway>/.exec(xt(e, "Location") ? e : "") || [null])[0];
+      return {title: xt(e, "EventTitle"), desc: xt(e, "Description"), type: xt(e, "EventType"), road: fe ? roadKey(xt(fe, "Road")) : "",
+        dir: fe ? xt(fe, "Direction") : "", km0: fe ? fwKm(xt(fe, "StartKM")) : 0, km1: fe ? fwKm(xt(fe, "EndKM")) : 0,
+        impact: xt(e, "Impact/Description"), lanes: xt(e, "Impact/BlockedLanes"), time: xt(e, "PublishTime").slice(0, 16).replace("T", " ")};
+    });
+    return {live, events};
+  }, {force});
+  const routeSections = (sec, road, d) => Object.values(sec).filter(s => s.road === road && s.dir === d)
+    .sort((a, b) => (d === "N" || d === "W" ? b.km0 - a.km0 : a.km0 - b.km0));
+  const speedColor = (v, limit = 100) => v == null || v < 0 ? "#888888" : v >= Math.min(80, limit * 0.8) ? "#1f9d55" : v >= 60 ? "#d6a400" : v >= 40 ? "#ee7d1a" : "#d63a3a";
+  function fwTrip(segs, live) {   // 有即時用即時、沒有用速限估
+    let ts = 0, km = 0, slow = 0;
+    for (const s of segs) {
+      const lv = live[s.id] || {};
+      let t = lv.time ?? -1;
+      if (t <= 0) t = s.length / Math.max(s.limit || 90, 1) * 3600;
+      ts += t; km += s.length;
+      const sp = lv.speed ?? -1;
+      if (sp >= 0 && sp < 60) slow++;
+    }
+    return {min: ts / 60, km, speed: ts ? km / (ts / 3600) : 0, slow};
+  }
+  const roadOrder = r => { const m = /\d+/.exec(r); return [r.startsWith("國道") ? 0 : 1, m ? +m[0] : 99, r]; };
+  const cmpArr = (a, b) => { for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1; return 0; };
+  H.fw_roads = async () => {
+    const sec = await fwStatic(), all = Object.values(sec), out = {};
+    for (const road of [...new Set(all.map(s => s.road))].sort((a, b) => cmpArr(roadOrder(a), roadOrder(b)))) {
+      const dirs = {};
+      for (const d of [...new Set(all.filter(s => s.road === road).map(s => s.dir))].sort((a, b) => "SNEW".indexOf(a) - "SNEW".indexOf(b))) {
+        const segs = routeSections(sec, road, d);
+        if (segs.length) dirs[d] = [segs[0].start, ...segs.map(s => s.end)];
+      }
+      if (Object.keys(dirs).length) out[road] = dirs;
+    }
+    return {roads: out, dir_name: FW_DIR};
+  };
+  H.fw = async q => {
+    const road = q.road || "", d = q.dir || "", a = q.from || "", b = q.to || "";
+    const segs = routeSections(await fwStatic(), road, d);
+    const names = segs.length ? [segs[0].start, ...segs.map(s => s.end)] : [];
+    if (!names.includes(a) || !names.includes(b) || names.indexOf(a) >= names.indexOf(b)) throw new PhoneError("這個路段找不到,請重新設定起訖");
+    const lv = await within(fwLive(!!q.refresh), 30000), live = (lv && lv.live) || {}, events = (lv && lv.events) || [];
+    const part = segs.slice(names.indexOf(a), names.indexOf(b)), tr = fwTrip(part, live);
+    const lo = Math.min(...part.map(s => Math.min(s.km0, s.km1))), hi = Math.max(...part.map(s => Math.max(s.km0, s.km1)));
+    const dname = FW_DIR[d] || "", hot = x => x.type === "1" || x.title.includes("事故");
+    const evs = events.filter(x => x.road === road && (!x.dir || x.dir.includes(dname) || x.dir.includes("雙向")) && lo - 0.5 <= x.km0 && x.km0 <= hi + 0.5)
+      .sort((x, y) => (hot(x) === hot(y) ? x.km0 - y.km0 : hot(x) ? -1 : 1));
+    const rows = part.map(s => { const v = (live[s.id] || {}).speed ?? -1; return {a: s.start, b: s.end, speed: v, limit: s.limit, col: speedColor(v, s.limit)}; });
+    return {min: tr.min, km: tr.km, speed: tr.speed, slow: tr.slow, rows, live: Object.keys(live).length > 0,
+      events: evs.slice(0, 12).map(x => Object.assign({}, x, {hot: hot(x)})), time: twClock().hm};
   };
 
   function clampDay(y, m, d) {
