@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.13";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.14";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -463,7 +463,8 @@
     return {places: Array.isArray(j) && j.length ? [{lat: parseFloat(j[0].lat), lon: parseFloat(j[0].lon), name: j[0].display_name || s}] : []};
   };
   // 中油牌價（同電腦版 core.fetch_oil：先讀歷史牌價表算漲跌，失敗再用即時 API；兩個都沒有 CORS → 外殼代查）
-  const OIL_HISTORY_URL = "https://www.cpc.com.tw/historyprice.aspx?n=2890";
+  // 12/11 中油改版：舊的 historyprice.aspx 變 404 → 新 JSON API（最近 7 週，有 CORS）；parseCpcHistory 兩種都看得懂（電腦版 core.py 同步改）
+  const OIL_HISTORY_URL = "https://www-siteapi.cpc.com.tw/1/HistoryPrice/469?handler=PriceData";
   const OIL_API_URL = "https://vipmbr.cpc.com.tw/CPCSTN/ListPriceWebService.asmx/getCPCMainProdListPrice_Chinese";
   const unHtml = s => s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/&amp;/g, "&");
@@ -471,6 +472,15 @@
   const oilPrice = s => { const t = String(s == null ? "" : s).replace(/,/g, "").trim(); const v = t === "" ? NaN : Number(t); return isFinite(v) && v >= 5 && v <= 200 ? v : null; };
   function parseCpcHistory(html) {
     const out = [];
+    if (html.trimStart().startsWith("{")) {
+      let rows = [];
+      try { rows = JSON.parse(html).TableData || []; } catch (e) { return out; }
+      for (const x of rows) {
+        const prices = ["Price92", "Price95", "Price98", "PriceDiesel"].map(k => oilPrice(x[k]));
+        if (x.Date && prices.every(p => p !== null)) out.push([String(x.Date), prices]);
+      }
+      return out;
+    }
     for (const tr of html.split(/<tr[\s>]/i).slice(1)) {
       const tds = [...tr.split(/<\/tr>/i)[0].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map(m => tdText(m[1]));
       if (tds.length >= 5 && tds[0].includes("/")) {
@@ -508,6 +518,20 @@
       if (res) return {date: res[0], prices: res[1], prev: null, src: "中油即時牌價"};
     } catch (e) { err = err || e; }
     throw new PhoneError(`讀不到中油牌價（${err ? err.message : "格式不符"}）`);
+  }, {persist: true});
+  // ── 第 3 步理財（12/11）：油價走勢（api_oil_hist，最多 26 週）、匯率（core.fetch_rates，以台幣為基準）──
+  H.oil_hist = async () => {
+    const rows = await cached("oil_hist", 1800, async () => {
+      const r = await http(OIL_HISTORY_URL), rows = r.status < 400 ? parseCpcHistory(r.body) : [];
+      if (!rows.length) throw new PhoneError("讀不到中油歷史牌價，等一下再試");
+      return rows;
+    }, {persist: true});
+    return {rows: rows.slice(0, 26).map(([date, prices]) => ({date, prices}))};
+  };
+  H.rates = async () => cached("fx", 1800, async () => {
+    const j = await getJson("https://api.exchangerate-api.com/v4/latest/TWD", {timeout: 10000});
+    if (!j.rates || !Object.keys(j.rates).length) throw new PhoneError("匯率資料是空的，等一下再試");
+    return {rates: j.rates, date: j.date || "", got: Date.now() / 1000};
   }, {persist: true});
   // ── 停班停課、颱風、警特報、地震（同電腦版 api_alerts／life.py；四個網站都沒有 CORS → 外殼代查；哪個抓不到那一項就是 null）──
   const CWA = "https://www.cwa.gov.tw";
