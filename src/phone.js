@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.16";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.17";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -1385,6 +1385,44 @@
     for (const s of subs) cost += (parseFloat(s.amt) || 0) / (s.cycle === "每年" ? 12 : 1);
     return {bus: null, garbage: got.garbage ?? null, outage: got.outage ?? null, comics: null, dues, sub_cost: cost, time: now.hm};
   };
+  // ── 分帳（第 3 步，12/11）：api.api_split＋life.split_bill／settle 照搬（不用上網）──
+  const pyRound = x => { const f = Math.floor(x), d = x - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f % 2 === 0 ? f : f + 1); };   // Python round：剛好 .5 取偶數
+  function settle(paid, owe) {   // 最少轉帳次數的近似解 [[誰, 給誰, 金額]]
+    const bal = {};
+    for (const p of new Set([...Object.keys(paid), ...Object.keys(owe)])) bal[p] = pyRound((paid[p] || 0) - (owe[p] || 0));
+    const cred = Object.entries(bal).filter(([, v]) => v > 0).map(([p, v]) => [p, v]).sort((a, b) => b[1] - a[1]);
+    const debt = Object.entries(bal).filter(([, v]) => v < 0).map(([p, v]) => [p, -v]).sort((a, b) => b[1] - a[1]);
+    const out = [];
+    let i = 0, j = 0;
+    while (i < debt.length && j < cred.length) {
+      const amt = Math.min(debt[i][1], cred[j][1]);
+      if (amt > 0) out.push([debt[i][0], cred[j][0], Math.trunc(amt)]);
+      debt[i][1] -= amt; cred[j][1] -= amt;
+      if (debt[i][1] <= 0) i++;
+      if (cred[j][1] <= 0) j++;
+    }
+    return out;
+  }
+  H.split = async (q, b) => {
+    b = b || {};
+    const members = (b.members || []).filter(m => String(m).trim()).map(m => String(m).slice(0, 12)).slice(0, 20);
+    if (members.length < 2) throw new PhoneError("至少要兩個人");
+    const items = (b.items || []).filter(it => it && typeof it === "object" && !Array.isArray(it)).slice(0, 60).map(it => ({name: String(it.name || "").slice(0, 20),
+      payer: it.payer, amount: parseFloat(it.amount || 0) || 0, share: (it.share || []).filter(m => members.includes(m))}));
+    const svc = b.svc ? 0.1 : 0, paid = {}, owe = {};
+    for (const m of members) { paid[m] = 0; owe[m] = 0; }
+    let total = 0;
+    for (const it of items) {
+      const amt = (parseFloat(it.amount || 0) || 0) * (1 + svc);
+      if (amt <= 0 || !(it.payer in paid)) continue;
+      let share = (it.share && it.share.length ? it.share : members).filter(m => m in owe);
+      if (!share.length) share = members;
+      total += amt; paid[it.payer] += amt;
+      for (const m of share) owe[m] += amt / share.length;
+    }
+    return {total, paid, owe, transfers: settle(paid, owe)};
+  };
+
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
   async function api(name, params = null, body = undefined) {
