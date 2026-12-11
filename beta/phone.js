@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.12";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.13";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -1037,6 +1037,117 @@
     const s = parkSort(rows, lat);
     return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: avr ? avr.upd : "", near: s.near, areas: [...new Set(desc.map(p => p.area).filter(Boolean))].sort(),
       county, live: Object.keys(avail).length > 0, src: "臺北市政府交通局"};
+  };
+
+  // ── 加油、充電（第 2 步，12/11）：api.api_fuel＋daily.parse_cpc／pois（_photon → _overpass → _nominatim）照搬 ──
+  // 中油站點（外殼代查，存手機一天）；其他品牌加油站、充電站用 OpenStreetMap（同一個位置一天內共用）。pois 之後附近美食也能用
+  const CPC_STN_URL = "https://vipmbr.cpc.com.tw/opendata/getstationinfo";
+  const OVERPASS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"];
+  const PHRASE = {restaurant: "restaurant", fast_food: "fast food", cafe: "cafe", food_court: "food court", ice_cream: "ice cream", bar: "bar",
+    fuel: "fuel", charging_station: "charging station"};
+  const r3 = x => Math.round(x * 1000) / 1000;
+  const cpcStations = () => cached("cpc_stn", 86400, async () => {
+    const j = await getJson(CPC_STN_URL, {timeout: 60000}), out = [];
+    for (const x of Array.isArray(j) ? j : []) {
+      const lat = parseFloat(x["緯度"]), lon = parseFloat(x["經度"]);
+      if (!isFinite(lat) || !isFinite(lon)) continue;
+      out.push({name: "中油 " + String(x["站名"] ?? ""), brand: "中油", lat, lon, addr: `${x["縣市"] ?? ""}${x["鄉鎮區"] ?? ""}${x["地址"] ?? ""}`,
+        tel: x["電話"] ?? "", hours: x["營業時間"] ?? "", fuels: [["無鉛92", "92"], ["無鉛95", "95"], ["無鉛98", "98"], ["超柴", "柴油"]].filter(([k]) => x[k] === 1).map(([, n]) => n),
+        self: !!(x["刷卡自助"] || x["自助柴油站"]), open: String(x["營業中"] ?? "1") === "1", kind: x["類別"] ?? ""});
+    }
+    if (!out.length) throw new PhoneError("中油加油站資料是空的，等一下再試");
+    return out;
+  }, {persist: true});
+  async function photon(lat, lon, radius, kinds) {
+    const out = {};
+    for (const k of kinds) {
+      const qs = new URLSearchParams({lat: lat.toFixed(5), lon: lon.toFixed(5), radius: String(Math.max(radius / 1000, 0.1)), limit: "50", osm_tag: `amenity:${k}`, lang: "default"});
+      const r = await http("https://photon.komoot.io/reverse?" + qs, {timeout: 15000});
+      if (r.status !== 200) return null;
+      for (const f of JSON.parse(r.body).features || []) {
+        const pr = f.properties || {}, [lo, la] = f.geometry.coordinates, addr = `${pr.street || ""}${pr.housenumber || ""}`, id = `${pr.osm_type}${pr.osm_id}`;
+        out[id] = {id, name: pr.name || "", lat: la, lon: lo, tags: Object.assign({amenity: pr.osm_value || k}, addr ? {"addr:street": addr} : {})};
+      }
+    }
+    return Object.values(out);
+  }
+  async function overpass(lat, lon, radius, kinds) {
+    const q = `[out:json][timeout:10];(nwr["amenity"~"^(${kinds.join("|")})$"](around:${radius},${lat.toFixed(5)},${lon.toFixed(5)}););out center 300;`;
+    for (const url of OVERPASS) {
+      let r;
+      try { r = await http(url, {method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"}, body: "data=" + encodeURIComponent(q), timeout: 12000}); }
+      catch (e) { continue; }
+      if (r.status !== 200 || !r.body.trimStart().startsWith("{")) continue;
+      const out = [];
+      for (const e of JSON.parse(r.body).elements || []) {
+        const tg = e.tags || {}, la = e.lat || (e.center || {}).lat, lo = e.lon || (e.center || {}).lon;
+        if (la != null) out.push({id: `${e.type}${e.id}`, name: tg["name:zh"] || tg.name || "", tags: tg, lat: la, lon: lo});
+      }
+      return out;
+    }
+    return null;
+  }
+  async function nominatimPois(lat, lon, radius, kinds) {   // Overpass 滿載時的備案：每次最多 50 筆，滿了切四塊再查（每秒最多 1 次）
+    const dlat = radius / 111000, dlon = radius / (111000 * Math.max(Math.cos(lat * Math.PI / 180), 0.2)), out = {};
+    let last = 0;
+    async function ask(kind, la0, lo0, la1, lo1, depth) {
+      const wait = 1050 - (Date.now() - last);
+      if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      last = Date.now();
+      const qs = new URLSearchParams({q: `[${PHRASE[kind]}]`, format: "jsonv2", viewbox: `${lo0},${la1},${lo1},${la0}`, bounded: "1", limit: "50", extratags: "1", "accept-language": "zh-TW"});
+      const j = await getJson("https://nominatim.openstreetmap.org/search?" + qs, {timeout: 20000});
+      for (const x of j) {
+        const id = `${x.osm_type}${x.osm_id}`;
+        out[id] = {id, name: x.name || "", tags: Object.assign({amenity: x.type || kind}, x.extratags || {}), lat: parseFloat(x.lat), lon: parseFloat(x.lon)};
+      }
+      if (j.length >= 50 && !depth) {
+        const mla = (la0 + la1) / 2, mlo = (lo0 + lo1) / 2;
+        for (const [a, b, c, d] of [[la0, lo0, mla, mlo], [la0, mlo, mla, lo1], [mla, lo0, la1, mlo], [mla, mlo, la1, lo1]]) await ask(kind, a, b, c, d, 1);
+      }
+    }
+    for (const k of kinds) await ask(k, lat + dlat, lon - dlon, lat - dlat, lon + dlon, 0);
+    return Object.values(out);
+  }
+  async function pois(lat, lon, radius, kinds) {   // daily.pois：哪個能用就用哪個，依距離排序
+    let rows = null;
+    for (const fn of [photon, overpass, nominatimPois]) {
+      try { rows = await fn(lat, lon, radius, kinds); } catch (e) { rows = null; }
+      if (rows) break;
+    }
+    if (!rows) throw new PhoneError("店家資料的伺服器現在都太忙,等一兩分鐘再重新整理");
+    return rows.map(r => Object.assign(r, {dist: haversine(lat, lon, r.lat, r.lon)})).filter(r => r.dist <= radius / 1000 * 1.05).sort((a, b) => a.dist - b.dist);
+  }
+  const fuelOsm = (lat, lon, radius) => cached(`fosm:${lat},${lon},${radius}`, 86400, () => pois(lat, lon, radius, ["fuel", "charging_station"]));
+  H.fuel = async q => {
+    const lat = pf(q.lat), lon = pf(q.lon);
+    if (lat == null || lon == null || Math.abs(lat) > 90 || Math.abs(lon) > 180) throw new PhoneError("沒有位置:請按「用我的位置」或到設定把「家」設好");
+    const radius = Math.max(500, Math.min(10000, Math.trunc(pf(q.r, 3000))));
+    if ((q.mode || "fuel") === "fuel") {
+      const rows = [];
+      for (const s of await cpcStations()) {
+        if (Math.abs(s.lat - lat) < 0.1 && Math.abs(s.lon - lon) < 0.1) {
+          const dist = haversine(lat, lon, s.lat, s.lon);
+          if (dist <= radius / 1000) rows.push(Object.assign({}, s, {dist}));
+        }
+      }
+      if (q.osm) {
+        for (const x of (await within(fuelOsm(r3(lat), r3(lon), radius), 30000)) || []) {
+          const tg = x.tags, brand = tg.brand || tg.operator || "";
+          if (tg.amenity !== "fuel" || brand.includes("中油") || brand.toUpperCase().includes("CPC")) continue;
+          rows.push({name: x.name || brand || "加油站", brand, lat: x.lat, lon: x.lon, addr: tg["addr:full"] || tg["addr:street"] || "", tel: tg.phone || "",
+            hours: tg.opening_hours || "", fuels: [], self: tg.self_service === "yes", open: true, kind: "", dist: x.dist});
+        }
+      }
+      rows.sort((a, b) => a.dist - b.dist);
+      return {rows: rows.slice(0, 30), count: rows.length};
+    }
+    const out = (await fuelOsm(r3(lat), r3(lon), radius)).filter(x => x.tags.amenity === "charging_station").map(r => {
+      const tg = r.tags, swap = (r.name + String(tg.brand || "") + String(tg.operator || "")).toLowerCase().includes("gogoro");
+      const sockets = Object.keys(tg).filter(k => k.startsWith("socket:") && k.split(":").length === 2).map(k => k.split(":")[1].toUpperCase()).join("、");
+      return {name: r.name || tg.operator || tg.brand || "充電站", lat: r.lat, lon: r.lon, dist: r.dist, swap, sockets, op: tg.operator || tg.brand || "",
+        hours: tg.opening_hours || "", addr: tg["addr:street"] || ""};
+    });
+    return {rows: out.slice(0, 40), count: out.length};
   };
 
   function clampDay(y, m, d) {
