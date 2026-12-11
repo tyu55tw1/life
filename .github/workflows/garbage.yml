@@ -1,0 +1,25 @@
+# 垃圾車清運點每週一整理一次（台南、台北、新北開放資料 → data/garbage/*.json），手機版從 Pages 抓精簡檔。
+# 也可以在 GitHub 的 Actions 頁面手動按 Run workflow。
+name: 垃圾車清運點
+on:
+  schedule:
+    - cron: "30 19 * * 0"   # 台灣週一 03:30
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tools/garbage.py
+      - name: 有變才 commit
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add data/garbage
+          git diff --cached --quiet || (git commit -m "垃圾車清運點每週更新" && git push)
