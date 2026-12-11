@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.17";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.18";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -1421,6 +1421,71 @@
       for (const m of share) owe[m] += amt / share.length;
     }
     return {total, paid, owe, transfers: settle(paid, owe)};
+  };
+
+  // ── 銀行牌告（life.fetch_bank_rates：第一銀行，抓不到改永豐）、除權息預告（life.fetch_dividends：證交所＋櫃買）。都沒有 CORS → 外殼代查 ──
+  const FIRSTBANK_URL = "https://ibank.firstbank.com.tw/NetBank/7/0201.html?sh=none";
+  const SINOPAC_URL = "https://mma.sinopac.com/ws/share/rate/ws_exchange.ashx";
+  const twMdHm = () => { const t = new Date(Date.now() + 8 * 3600000), z = n => String(n).padStart(2, "0"); return `${z(t.getUTCMonth() + 1)}/${z(t.getUTCDate())} ${z(t.getUTCHours())}:${z(t.getUTCMinutes())}`; };
+  H.bank = async () => cached("bank", 600, async () => {
+    let err = null;
+    try {
+      // 沒帶中文語言標頭，第一銀行會給英文版（「即期／現鈔」變英文就解析不到）
+      const r = await http(FIRSTBANK_URL, {timeout: 15000, headers: {"Accept-Language": "zh-TW,zh;q=0.9,en;q=0.6"}}), rates = {};
+      for (const tr of rowsOf(r.body)) {
+        const tds = cells(tr);
+        if (tds.length < 4) continue;
+        const m = /\(([A-Z]{3})\)/.exec(tds[0]), kind = {"即期": "spot", "現鈔": "cash"}[tds[1].trim()];
+        if (!(m && kind)) continue;
+        const buy = pf(tds[2]), sell = pf(tds[3]);
+        if (buy && sell) (rates[m[1]] = rates[m[1]] || {})[kind] = [buy, sell];
+      }
+      if (Object.keys(rates).length >= 5) return {bank: "第一銀行", rates, time: twMdHm()};
+    } catch (e) { err = e; }
+    const rates = {};
+    for (const [typ, kind] of [["CASH", "cash"], ["REMIT", "spot"]]) {
+      const j = await getJson(`${SINOPAC_URL}?exchangeType=${typ}`, {timeout: 15000});
+      for (const blk of Array.isArray(j) ? j : [j]) for (const x of (blk && blk.SubInfo) || []) {
+        const code = x.DataValue4 || "", buy = pf(x.DataValue2), sell = pf(x.DataValue3);
+        if (/^[A-Z]{3}$/.test(code) && buy && sell) (rates[code] = rates[code] || {})[kind] = [buy, sell];
+      }
+    }
+    if (!Object.keys(rates).length) throw new PhoneError(`銀行牌告都抓不到（${err ? err.message : "無資料"}）`);
+    return {bank: "永豐銀行", rates, time: twMdHm()};
+  });
+  function rocDate(s) {   // life.roc_to_date：「115年10月15日」「1151015」「115/10/15」→ "YYYY-MM-DD"
+    s = String(s ?? "").trim();
+    let y, mo, d;
+    if (/^\d+$/.test(s)) { if (s.length !== 6 && s.length !== 7) return null; const t = s.padStart(7, "0"); y = +t.slice(0, 3); mo = +t.slice(3, 5); d = +t.slice(5, 7); }
+    else { const m = /(\d{2,3})\D+(\d{1,2})\D+(\d{1,2})/.exec(s); if (!m) return null; [y, mo, d] = [+m[1], +m[2], +m[3]]; }
+    const dt = new Date(Date.UTC(y + 1911, mo - 1, d));
+    return dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d ? dt.toISOString().slice(0, 10) : null;
+  }
+  H.dividends = async () => {
+    const rows = await cached("divs", 3600, async () => {
+      const out = [], errs = [];
+      try {
+        const j = await getJson("https://www.twse.com.tw/rwd/zh/exRight/TWT48U?response=json", {timeout: 15000}), f = j.fields || [];
+        for (const row of j.data || []) {
+          const r = {};
+          f.forEach((k, i) => { r[k] = row[i]; });
+          const d = rocDate(r["除權除息日期"] || "");
+          if (d) out.push({date: d, code: String(r["股票代號"] ?? "").trim(), name: String(r["名稱"] ?? "").trim(), kind: r["除權息"] ?? "",
+            cash: pf(r["現金股利"], 0), stock: pf(r["無償配股率"], 0), market: "上市"});
+        }
+      } catch (e) { errs.push(e); }
+      try {
+        for (const r of (await getJson("https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost", {timeout: 15000})) || []) {
+          const d = rocDate(r.ExRrightsExDividendDate || "");
+          if (d) out.push({date: d, code: String(r.SecuritiesCompanyCode ?? "").trim(), name: String(r.CompanyName ?? "").trim(),
+            kind: String(r.ExRrightsExDividend || "").replace(/除/g, ""), cash: pf(r.CashDividend, 0), stock: pf(r.StockDividendRatio, 0), market: "上櫃"});
+        }
+      } catch (e) { errs.push(e); }
+      if (!out.length && errs.length) throw errs[0];
+      return out;
+    });
+    const today = twClock().day, from = addDays(today, -3);
+    return {rows: rows.filter(x => x.date >= from).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0)), today};
   };
 
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
