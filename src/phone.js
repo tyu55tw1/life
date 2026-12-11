@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.8";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.9";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -212,6 +212,87 @@
   const wxRaw = city => cached("wx:" + city, 600,
     () => getJson(`https://wttr.in/${encodeURIComponent(city)}?format=j1&lang=zh-tw`, {timeout: 20000}));
 
+  // ── 天氣主要用中央氣象署（0.9，12/11；12/03 使用者：wttr.in 常回 500）：官網鄉鎮頁自己用的公開檔，不用金鑰。
+  //    台灣 13 個城市各取一個代表區（市政府那一區）；國外城市、氣象署連不上才用 wttr.in。電腦版、家人雲端版不動。
+  //    檔案：/V8/C/W/Town/MOD/3hr|Week/鄉鎮_PC.html（逐時、一週表格）、/Data/js/GT/TableData_GT_T_縣市.js（現在的溫度、體感、濕度）
+  //    網址要帶 ?T=YYYYMMDDHH-（分鐘/10），不帶會被官網防火牆擋（跟官網 GetDataTime 'M' 一樣） ──
+  const CWA_TOWN = {Taipei: "6300500", "New Taipei": "6500100", Taoyuan: "6800100", Taichung: "6600600", Tainan: "6703200",
+    Kaohsiung: "6400800", Hsinchu: "1001801", Keelung: "1001704", Yilan: "1000201", Hualien: "1001501", Taitung: "1001401",
+    Chiayi: "1002001", Pingtung: "1001301"};
+  const cwaT = () => { const d = new Date(Date.now() + 8 * 3600000), p = n => String(n).padStart(2, "0");
+    return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}-${Math.floor(d.getUTCMinutes() / 10)}`; };
+  const tagText = s => String(s || "").replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&le;/g, "≤").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+  // 表格 → {列名: [{t: 文字, a: 圖示說明}]}，colspan 攤開成一格一格（逐時表前幾小時一格、後面三小時合一格）
+  function cwaRows(html) {
+    const out = {};
+    for (const tr of html.match(/<tr[^>]*>[\s\S]*?<\/tr>/g) || []) {
+      const cells = [...tr.matchAll(/<t([hd])([^>]*)>([\s\S]*?)<\/t\1>/g)];
+      if (cells.length < 2) continue;
+      const vals = [];
+      for (const c of cells.slice(1)) {
+        const alt = /\b(?:title|alt)="([^"]*)"/.exec(c[3]);
+        const v = {t: tagText(c[3]), a: alt ? alt[1].replace(/^.*，/, "") : ""};
+        for (let n = +((/colspan="(\d+)"/.exec(c[2]) || [0, 1])[1]); n > 0; n--) vals.push(v);
+      }
+      out[tagText(cells[0][3])] = vals;
+    }
+    return out;
+  }
+  // 氣象署的「晴時多雲／多雲時晴」用 ⛅（wxIcon 先看到「晴」會給 ☀️）
+  const cwaIcon = d => /晴/.test(d) && /雲/.test(d) && !/雨|雷|雪/.test(d) ? "⛅" : wxIcon(d);
+  const firstInt = s => { const m = /-?\d+/.exec(s || ""); return m ? +m[0] : null; };
+  const mdLabel = s => { const m = /(\d+)\/(\d+)\s*星期(.)/.exec(s || ""); return m ? `${+m[1]}/${+m[2]} (${m[3]})` : s || ""; };
+  async function cwaRaw(tid) {
+    const cid = tid.startsWith("100") ? tid.slice(0, 5) : tid.slice(0, 2), T = cwaT();
+    const get = async (u, ok) => {
+      const r = await http(`https://www.cwa.gov.tw${u}?T=${T}`, {timeout: 20000});
+      if (r.status >= 400 || !ok.test(r.body)) throw new PhoneError("氣象署網站暫時連不上，等一下再試");
+      return r.body;
+    };
+    const [h3, wk, gt] = await Promise.all([get(`/V8/C/W/Town/MOD/3hr/${tid}_3hr_PC.html`, /<tr/), get(`/V8/C/W/Town/MOD/Week/${tid}_Week_PC.html`, /<tr/),
+      get(`/Data/js/GT/TableData_GT_T_${cid}.js`, /var GT/).catch(() => "")]);
+    const g = new RegExp(`'${tid}':\\{([^}]*)\\}`).exec(gt);
+    const now = {};
+    if (g) for (const [, k, v] of g[1].matchAll(/'(\w+)':'([^']*)'/g)) now[k] = v;
+    return {h: cwaRows(h3), w: cwaRows(wk), now};
+  }
+  function cwaParse(raw, area) {
+    const {h, w, now} = raw, col = (r, i) => ((h[r] || [])[i] || {t: "", a: ""});
+    const n = (h["時間"] || []).length;
+    if (!n) throw new PhoneError("氣象署這次沒給資料，等一下再試");
+    const descOf = i => col("天氣狀況", i).a || col("天氣狀況", i).t;
+    // 逐 3 小時：第一格（現在這個小時）＋之後整點是 3 的倍數，共 9 格
+    const hours = [];
+    for (let i = 0; i < n && hours.length < 9; i++) {
+      const hh = firstInt(col("時間", i).t);
+      if (i && hh % 3) continue;
+      const desc = descOf(i);
+      hours.push({t: i ? `${String(hh).padStart(2, "0")}時` : "現在", day: col("日期", i).t !== col("日期", 0).t,
+        temp: String(firstInt(col("溫度", i).t) ?? "-"), rain: firstInt(col("降雨機率", i).t) || 0, desc, icon: cwaIcon(desc)});
+    }
+    // 三天：今天用逐時表剩下的小時，明後天用一週表（白天＋晚上）
+    const days = [];
+    const today = [...Array(n).keys()].filter(i => col("日期", i).t === col("日期", 0).t);
+    const temps = today.map(i => firstInt(col("溫度", i).t)).filter(x => x != null);
+    const noon = today.find(i => firstInt(col("時間", i).t) >= 12) ?? today[0];
+    const d0 = descOf(noon);
+    days.push({label: mdLabel(col("日期", 0).t), hi: temps.length ? String(Math.max(...temps)) : "-", lo: temps.length ? String(Math.min(...temps)) : "-",
+      rain: Math.max(0, ...today.map(i => firstInt(col("降雨機率", i).t) || 0)), desc: d0, icon: cwaIcon(d0)});
+    const wd = w["日期"] || [], wc = (r, i) => ((w[r] || [])[i] || {t: "", a: ""});
+    for (const dt of [...new Set(wd.map(x => x.t))]) {
+      if (dt === col("日期", 0).t || days.length >= 3) continue;
+      const ix = [...wd.keys()].filter(j => wd[j].t === dt), i = ix[0];
+      const his = ix.map(j => firstInt(wc("最高溫", j).t)).filter(x => x != null), los = ix.map(j => firstInt(wc("最低溫", j).t)).filter(x => x != null);
+      const desc = wc("天氣狀況", i).a || wc("天氣狀況", i).t;
+      days.push({label: mdLabel(wd[i].t), hi: his.length ? String(Math.max(...his)) : "-", lo: los.length ? String(Math.min(...los)) : "-",
+        rain: Math.max(0, ...ix.map(j => firstInt(wc("降雨機率", j).t) || 0)), desc, icon: cwaIcon(desc)});
+    }
+    const desc = descOf(0), ms = firstInt(col("風速(m/s)", 0).t);
+    return {area, temp: now.C_T || String(firstInt(col("溫度", 0).t) ?? "-"), feel: now.C_AT || String(firstInt(col("體感溫度", 0).t) ?? "-"),
+      humid: now.RH || String(firstInt(col("相對溼度", 0).t) ?? "-"), wind: ms == null ? "-" : String(Math.round(ms * 3.6)),
+      uv: String(firstInt(wc("紫外線", 0).t) ?? 0), vis: "-", desc, icon: cwaIcon(desc), rain: days[0].rain, days, hours, src: "中央氣象署"};
+  }
+
   // ── 空氣品質（life.py 的 parse_aqi／aqi_level 照搬）──
   const AQI_URL = "https://data.moenv.gov.tw/api/v2/aqx_p_432";
   const MOENV_PUBLIC_KEY = "e8dd42e6-9b8b-43f8-991e-b3dee723a52d";   // 環境部公開的示範金鑰（電腦版也是用這把當預設）
@@ -304,7 +385,19 @@
     meta: async () => Object.assign({}, window.LIFE_META, {has_tdx: !!(keys().tdxId && keys().tdxSecret), has_claude: false}),
     refresh: async () => { clearCache(); return {}; },
     weather: async q => {
-      const j = await wxRaw(((q.q || "Taipei") + "").trim() || "Taipei");
+      const city = ((q.q || "Taipei") + "").trim() || "Taipei", tid = CWA_TOWN[city];
+      let cwaErr = null;
+      if (tid) {   // 台灣城市：先氣象署，連不上才 wttr.in
+        try {
+          const raw = await cached("cwa:" + tid, 600, () => cwaRaw(tid));
+          const d = cwaParse(raw, (window.LIFE_META.area_zh || {})[city] || city);
+          d.advice = clothing(toInt(d.feel), d.rain, toInt(d.uv));
+          if (raw.stale) d.stale = true;
+          return d;
+        } catch (e) { cwaErr = e; console.warn("氣象署天氣失敗，改用 wttr.in：", e.message); }
+      }
+      let j;
+      try { j = await wxRaw(city); } catch (e) { throw cwaErr ? new PhoneError("天氣網站暫時連不上（氣象署和備用的都查不到），等一下再試") : e; }
       if (!j || !j.current_condition) throw new PhoneError("天氣網站這次沒給資料，等一下再試");
       const d = parseWeather(j);
       d.advice = clothing(toInt(d.feel), d.rain, toInt(d.uv));
