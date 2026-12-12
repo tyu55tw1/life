@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.18";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.20";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -693,6 +693,141 @@
     return {kind, price: LOTTO_PRICE[kind], rows: genTickets(kind, n, mode).map(t => ({nums: t.nums, sum: t.sum, ac: t.ac,
       odd: t.nums.filter(x => x % 2).length, second: kind === "威力彩" ? (z || 1 + Math.floor(Math.random() * 8)) : null}))};
   };
+  // ── 賓果（0.20，12/12）：core.parse_bingo／bingo_freq／bingo_omission／bingo_pick／bingo_backtest／bingo_odds／bingo_uniformity 照搬。
+  //    pilio 開獎頁沒有 CORS → 外殼代查，5 分鐘；樂透「建議號碼」lotto_sug（plan_stats dp=False＋advisor_tickets）也在這裡 ──
+  const BINGO_URL = "https://www.pilio.idv.tw/bingo/list.asp";
+  const BINGO_PRICE = 25, BINGO_MULTS = [1, 2, 3, 4, 5, 10, 20, 50];
+  const BINGO_PAYOUT = {1: {1: 50}, 2: {2: 75, 1: 25}, 3: {3: 500, 2: 50}, 4: {4: 1000, 3: 100, 2: 25}, 5: {5: 7500, 4: 500, 3: 50},
+    6: {6: 25000, 5: 1000, 4: 200, 3: 25}, 7: {7: 80000, 6: 3000, 5: 300, 4: 50, 3: 25}, 8: {8: 500000, 7: 20000, 6: 1000, 5: 200, 4: 25, 0: 25},
+    9: {9: 1000000, 8: 100000, 7: 3000, 6: 500, 5: 100, 4: 25, 0: 25}, 10: {10: 5000000, 9: 250000, 8: 25000, 7: 2500, 6: 250, 5: 25, 0: 25}};
+  const bingoCap = (s, h) => (s === 10 && h === 10 ? 100000000 : 10000000);
+  function parseBingo(html) {   // 新到舊 [{id, nums(20 個)}]
+    const data = [], seen = new Set();
+    for (const tr of rowsOf(html)) {
+      const text = textOf(tr, " "), m = /(?<!\d)(1[1-9]\d{7})(?!\d)/.exec(text);
+      if (!m) continue;
+      const id = +m[1];
+      if (seen.has(id)) continue;
+      let nums = [];
+      for (const t of text.slice(m.index + m[0].length).match(/(?<![\d/:.])\d{1,2}(?![\d/:.])/g) || []) { const n = +t; if (n >= 1 && n <= 80 && !nums.includes(n)) nums.push(n); }
+      if (nums.length < 20) {   // 退而求其次：舊版寬鬆解析
+        nums = [];
+        for (const t of text.match(/\d+/g) || []) { const n = +t; if (n >= 1 && n <= 80 && n !== id && !nums.includes(n)) nums.push(n); }
+      }
+      if (nums.length >= 20) { data.push({id, nums: nums.slice(0, 20)}); seen.add(id); }
+    }
+    return data.sort((a, b) => b.id - a.id);
+  }
+  const bingoDraws = () => cached("bingo", 300, async () => {
+    const r = await http(BINGO_URL, {timeout: 12000});
+    if (r.status >= 400) throw new PhoneError(`賓果開獎網站暫時有問題（HTTP ${r.status}），等一下再試`);
+    return parseBingo(r.body);
+  });
+  function bingoFreq(draws, P) { const c = {}; for (const d of draws.slice(0, P)) for (const n of d.nums) c[n] = (c[n] || 0) + 1; return c; }
+  function bingoOmit(draws) {
+    const om = {};
+    for (let n = 1; n <= 80; n++) om[n] = draws.length;
+    draws.forEach((d, i) => { for (const n of d.nums) if (om[n] === draws.length) om[n] = i; });
+    return om;
+  }
+  const R80 = [...Array(80).keys()].map(i => i + 1), asc = (a, b) => a - b;
+  function sample(arr, k) { const p = [...arr], out = []; for (let i = 0; i < k; i++) out.push(p.splice(Math.floor(Math.random() * p.length), 1)[0]); return out; }
+  function bingoPick(draws, mode, stars, P) {
+    if (!draws.length) return [];
+    const fr = bingoFreq(draws, P), f = n => fr[n] || 0;
+    const hot = [...R80].sort((a, b) => f(b) - f(a) || a - b), cold = [...R80].sort((a, b) => f(a) - f(b) || a - b);
+    if (mode === "hot") return hot.slice(0, stars).sort(asc);
+    if (mode === "cold") return cold.slice(0, stars).sort(asc);
+    if (mode === "mix") {
+      const pick = hot.slice(0, Math.floor(stars / 2));
+      for (const n of cold) { if (pick.length >= stars) break; if (!pick.includes(n)) pick.push(n); }
+      return pick.sort(asc);
+    }
+    if (mode === "omit") { const om = bingoOmit(draws); return [...R80].sort((a, b) => om[b] - om[a] || a - b).slice(0, stars).sort(asc); }
+    if (mode === "random") return sample(R80, stars).sort(asc);
+    return [];
+  }
+  function bingoOdds(stars) {   // 80 取 20，選 stars 個恰好中 k 個（超幾何分佈）
+    const pay = BINGO_PAYOUT[stars], total = comb(80, stars), rows = [];
+    let ev = 0, win = 0;
+    for (let k = 0; k <= stars; k++) {
+      const p = comb(20, k) * comb(60, stars - k) / total, prize = pay[k] || 0;
+      ev += p * prize; if (prize) win += p;
+      rows.push({hits: k, p, prize, ev: p * prize});
+    }
+    return {stars, rows, ev, rtp: ev / BINGO_PRICE, win};
+  }
+  function erfc(x) {   // Numerical Recipes erfcc（誤差 < 1.2e-7，只用來算 p 值）
+    const z = Math.abs(x), t = 1 / (1 + 0.5 * z);
+    const r = t * Math.exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 +
+      t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));
+    return x >= 0 ? r : 2 - r;
+  }
+  function bingoUni(draws) {   // 卡方適合度檢定（Wilson-Hilferty 近似）→ [卡方值, p 值, 球數]
+    const n = draws.length;
+    if (n < 10) return null;
+    const cnt = bingoFreq(draws, n), e = n * 20 / 80, df = 79;
+    let chi = 0;
+    for (let i = 1; i <= 80; i++) chi += ((cnt[i] || 0) - e) ** 2 / e;
+    const z = (Math.cbrt(chi / df) - (1 - 2 / (9 * df))) / Math.sqrt(2 / (9 * df));
+    return [chi, 0.5 * erfc(z / Math.SQRT2), n * 20];
+  }
+  const intQ = (q, k, d) => Math.trunc(pf(q[k], d));
+  H.bingo = async q => {
+    const draws = await bingoDraws();
+    if (!draws.length) throw new PhoneError("讀不到賓果開獎資料，等一下再試");
+    const P = Math.max(5, Math.min(draws.length, intQ(q, "P", 50))), stars = Math.max(1, Math.min(10, intQ(q, "stars", 3)));
+    const mode = q.mode || "hot", fr = bingoFreq(draws, P), f = n => fr[n] || 0;
+    const rank = [...R80].sort((a, b) => f(b) - f(a) || a - b), om = bingoOmit(draws);
+    return {n: draws.length, P, latest: draws.slice(0, 5).map(d => ({id: d.id, nums: [...d.nums].sort(asc)})),
+      freq: R80.map(f), hot: rank.slice(0, 10), cold: rank.slice(-10).sort(asc),
+      omit: [...R80].sort((a, b) => om[b] - om[a] || a - b).slice(0, 10).sort(asc),
+      picks: ["hot", "cold", "mix", "omit", "random"].includes(mode) ? bingoPick(draws, mode, stars, P) : [], uni: bingoUni(draws)};
+  };
+  H.bingo_bt = async q => {
+    const picks = [...new Set(String(q.picks || "").split(",").filter(x => /^\d+$/.test(x)).map(Number).filter(n => n >= 1 && n <= 80))].sort(asc).slice(0, 10);
+    if (!picks.length) throw new PhoneError("請先選號");
+    const draws = await bingoDraws(), N = Math.min(Math.max(10, intQ(q, "N", 20)), draws.length), need = picks.length / 2 + 0.5;
+    let total = 0, wins = 0;
+    const rows = draws.slice(0, N).map(d => {
+      const hit = picks.filter(n => d.nums.includes(n)), win = hit.length >= need;
+      total += hit.length; wins += win ? 1 : 0;
+      return {id: d.id, hit, win};
+    });
+    const n = rows.length;
+    return {n, avg: n ? total / n : 0, win_rate: n ? wins / n * 100 : 0, expect: picks.length * 20 / 80, rows};
+  };
+  H.bingo_odds = async q => {
+    const s = Math.max(1, Math.min(10, intQ(q, "s", 9)));
+    let m = intQ(q, "m", 1);
+    if (!BINGO_MULTS.includes(m)) m = 1;
+    const o = bingoOdds(s), prize = r => (r.prize ? Math.min(r.prize * m, bingoCap(s, r.hits)) : 0);
+    const ev = o.rows.reduce((a, r) => a + (r.prize ? r.p * prize(r) : 0), 0);
+    return {s, m, win: o.win, cost: 25 * m, rtp: ev / (25 * m), rows: o.rows.map(r => ({hits: r.hits, p: r.p, prize: prize(r)})),
+      cmp: [...Array(10).keys()].map(i => { const x = bingoOdds(i + 1); return {s: i + 1, win: x.win, rtp: x.rtp}; })};
+  };
+  const PAYOUT_RATE = {"大樂透": 0.56, "威力彩": 0.55};
+  function planStats1(game, stars) {   // core.plan_stats(game, stars, 1, dp=False) 會用到的幾個值
+    if (game === "賓果") {
+      const o = bingoOdds(stars);
+      return {price: BINGO_PRICE, p_any1: o.win, p_top1: o.rows[o.rows.length - 1].p, ev_each: o.ev};
+    }
+    const rows = lottoOdds(game).rows, fixed = LOTTO_FIXED[game];
+    const ev = game === "今彩539" ? rows.reduce((a, [name, , p]) => a + p * (fixed[name] || 0), 0) : PAYOUT_RATE[game] * LOTTO_PRICE[game];
+    return {price: LOTTO_PRICE[game], p_any1: rows.reduce((a, r) => a + r[2], 0), p_top1: rows[0][2], ev_each: ev};
+  }
+  const argMax = f => { let b = 1; for (let s = 2; s <= 10; s++) if (f(s) > f(b)) b = s; return b; };
+  H.lotto_sug = async () => {
+    const sug = argMax(s => bingoOdds(s).rtp), freq = argMax(s => bingoOdds(s).win), rows = [];
+    for (const [g, s] of [["賓果", sug], ["今彩539", 0], ["大樂透", 0], ["威力彩", 0]]) {
+      const r = planStats1(g, s);
+      const t = g === "賓果" ? {nums: sample(R80, s).sort(asc), second: null}
+        : Object.assign(genTickets(g, 1, "anti")[0], {second: g === "威力彩" ? 1 + Math.floor(Math.random() * 8) : null});
+      rows.push({game: g, stars: s, price: r.price, nums: t.nums, second: t.second, p_any: r.p_any1, p_top: r.p_top1, ev: r.ev_each});
+    }
+    return {rows, freq_stars: freq, freq_win: bingoOdds(freq).win};
+  };
+
   // ── 停班停課、颱風、警特報、地震（同電腦版 api_alerts／life.py；四個網站都沒有 CORS → 外殼代查；哪個抓不到那一項就是 null）──
   const CWA = "https://www.cwa.gov.tw";
   const WARN_JS = CWA + "/Data/js/warn/Warning_Content.js", EQ_LIST = CWA + "/V8/C/E/MOD/EQ_ROW.html";
@@ -1486,6 +1621,180 @@
     });
     const today = twClock().day, from = addDays(today, -3);
     return {rows: rows.filter(x => x.date >= from).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.code < b.code ? -1 : a.code > b.code ? 1 : 0)), today};
+  };
+
+  // ── 股票（0.19，12/12）：core.fetch_stock／build_stock、life.fetch_quotes 照搬。證交所即時（mis，沒有 CORS → 外殼代查，不用先拿 cookie）、
+  //    證交所日成交（有 CORS，直接查）、Yahoo（外殼代查，僅備援＋走勢圖）。即時報價記憶體 20 秒（跟電腦版一樣），日成交盤中 10 分鐘 ──
+  const MIS_API = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp";
+  const TWSE_DAY_API = "https://www.twse.com.tw/exchangeReport/STOCK_DAY";
+  const STOCK_ZH = (window.LIFE_META || {}).stock_zh || {};
+  const STOCK_RNG = Object.values((window.LIFE_META || {}).stock_ranges || {"3個月": "3mo"});
+  const twNow = () => { const t = new Date(Date.now() + 8 * 3600000), z = n => String(n).padStart(2, "0");
+    return {t, ymd: `${t.getUTCFullYear()}/${z(t.getUTCMonth() + 1)}/${z(t.getUTCDate())}`, hms: `${z(t.getUTCHours())}:${z(t.getUTCMinutes())}:${z(t.getUTCSeconds())}`}; };
+  function marketOpen() {   // core.market_open：週一～五 09:00～13:30（國定假日看資料日期）
+    const {t} = twNow(), d = t.getUTCDay(), hm = t.getUTCHours() * 60 + t.getUTCMinutes();
+    return d >= 1 && d <= 5 && hm >= 540 && hm < 810;
+  }
+  const d8 = s => { s = String(s || ""); return /^\d{8}$/.test(s) ? `${s.slice(0, 4)}/${s.slice(4, 6)}/${s.slice(6, 8)}` : ""; };
+  const misUrl = codes => `${MIS_API}?ex_ch=${encodeURIComponent(codes.map(c => `tse_${c}.tw|otc_${c}.tw`).join("|"))}&json=1&delay=0&_=${Date.now()}`;
+  async function misArr(codes) {   // 一次請求太多檔會回空 → 呼叫的人每 20 檔分一批；空的再試一次
+    let arr = [];
+    for (let i = 0; i < 2 && !arr.length; i++) {
+      try { arr = ((await getJson(misUrl(codes), {timeout: 12000, headers: {Referer: "https://mis.twse.com.tw/stock/index"}})) || {}).msgArray || []; }
+      catch (e) { if (i) throw new PhoneError("證交所即時報價暫時連不上，等一下再試"); }
+    }
+    return arr;
+  }
+  function parseMis(arr, code) {
+    for (const it of arr) {
+      if (it.c !== code || !it.n) continue;
+      return {name: it.n, ex: it.ex, price: pf(it.z), prev: pf(it.y), open: pf(it.o), high: pf(it.h), low: pf(it.l),
+        volume: pf(it.v), date: it.d || "", time: it.t || ""};
+    }
+    return null;
+  }
+  function parseTwseDay(j) {
+    if (!j || j.stat !== "OK") return [];
+    const out = [];
+    for (const row of j.data || []) {
+      try {
+        const [y, mo, d] = row[0].split("/"), close = pf(row[6]);
+        if (close === null || d === undefined) continue;
+        out.push({date: `${+y + 1911}/${String(+mo).padStart(2, "0")}/${String(+d).padStart(2, "0")}`, open: pf(row[3]),
+          high: pf(row[4]), low: pf(row[5]), close, vol: pf(row[1])});
+      } catch (e) { /* 跳過這列 */ }
+    }
+    return out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }
+  const twseNames = {}, twseHit = {};
+  async function twseRecent(code, months = 2) {   // 近兩個月日成交；盤中 10 分鐘內共用（避免被證交所限流）
+    const hit = twseHit[code];
+    if (hit && marketOpen() && Date.now() - hit.at < 600000) return hit.v;
+    let {t} = twNow(), y = t.getUTCFullYear(), m = t.getUTCMonth() + 1, rows = [];
+    for (let i = 0; i < months; i++) {
+      const jj = await getJson(`${TWSE_DAY_API}?response=json&date=${y}${String(m).padStart(2, "0")}01&stockNo=${code}`, {timeout: 10000});
+      rows = rows.concat(parseTwseDay(jj));
+      const nm = /\d+月\s+\S+\s+(.+?)\s+各日成交資訊/.exec((jj && jj.title) || "");
+      if (nm) twseNames[code] = nm[1].trim();
+      if (--m === 0) { y--; m = 12; }
+    }
+    const seen = new Set(), out = [];
+    for (const r of rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))) if (!seen.has(r.date)) { seen.add(r.date); out.push(r); }
+    twseHit[code] = {at: Date.now(), v: out};
+    return out;
+  }
+  function parseYahoo(j) {
+    const res = ((j && j.chart) || {}).result;
+    const r0 = res && res[0];
+    if (!r0) return null;
+    const meta = r0.meta || {}, ts = r0.timestamp || [];
+    const closes = ((((r0.indicators || {}).quote) || [{}])[0] || {}).close || [];
+    const off = meta.gmtoffset ?? 28800, labels = [], values = [];
+    ts.forEach((t, i) => {
+      const c = closes[i];
+      if (c === null || c === undefined) return;
+      const d = new Date((t + off) * 1000), z = n => String(n).padStart(2, "0");
+      labels.push(`${d.getUTCFullYear()}/${z(d.getUTCMonth() + 1)}/${z(d.getUTCDate())}`);
+      values.push(+c);
+    });
+    let price = meta.regularMarketPrice;
+    if ((price === null || price === undefined) && values.length) price = values[values.length - 1];
+    if (price === null || price === undefined) return null;
+    const prev = (values.length >= 2 ? values[values.length - 2] : meta.previousClose || meta.chartPreviousClose) || price;
+    return {name: meta.longName || meta.shortName || "", symbol: meta.symbol || "", price: +price, prev: +prev,
+      high: meta.regularMarketDayHigh ?? null, low: meta.regularMarketDayLow ?? null, volume: meta.regularMarketVolume ?? null,
+      hi52: meta.fiftyTwoWeekHigh ?? null, lo52: meta.fiftyTwoWeekLow ?? null, labels, values};
+  }
+  async function yahoo(code, rng) {
+    let last = null;
+    for (const suf of [".TW", ".TWO"]) {   // 上市／上櫃
+      try {
+        const r = await http(`https://query1.finance.yahoo.com/v8/finance/chart/${code}${suf}?range=${rng}&interval=1d`, {timeout: 12000});
+        if (r.status === 404) continue;
+        if (r.status >= 400) throw new PhoneError(`Yahoo 暫時有問題（HTTP ${r.status}）`);
+        const d = parseYahoo(JSON.parse(r.body));
+        if (d) return d;
+      } catch (e) { last = e; }
+    }
+    if (last) throw last;
+    return null;
+  }
+  function buildStock(code, mis, official, yh, zhName) {   // 合併：證交所即時 → 證交所日成交（收盤後以此為準）→ Yahoo（僅備援）
+    const today = twNow().ymd;
+    const oLast = official.length ? official[official.length - 1] : null, oPrev = official.length >= 2 ? official[official.length - 2] : null;
+    const mDate = mis ? d8(mis.date) : "";
+    let price = null, prev = null, hi = null, lo = null, vol = null, dateS = "", clock = "", src = "";
+    if (mis && mis.price !== null) {
+      price = mis.price; prev = mis.prev; dateS = mDate; clock = mis.time || "";
+      hi = mis.high; lo = mis.low; vol = mis.volume;
+      const live = marketOpen() && mDate === today;
+      src = live ? "證交所即時成交" : "證交所收盤價";
+      if (!live && oLast && oLast.date === mDate) {
+        price = oLast.close;
+        prev = oPrev ? oPrev.close : prev;
+        hi = oLast.high || hi; lo = oLast.low || lo;
+        vol = oLast.vol ? oLast.vol / 1000 : vol;
+      }
+    } else if (oLast) {
+      price = oLast.close; prev = oPrev ? oPrev.close : null;
+      dateS = oLast.date; hi = oLast.high; lo = oLast.low;
+      vol = oLast.vol ? oLast.vol / 1000 : null;
+      src = "證交所收盤價";
+    } else if (yh) {
+      price = yh.price; prev = yh.prev;
+      dateS = yh.labels.length ? yh.labels[yh.labels.length - 1] : "";
+      hi = yh.high; lo = yh.low;
+      vol = yh.volume ? yh.volume / 1000 : null;
+      src = "Yahoo(可能延遲,僅供參考)";
+    } else throw new PhoneError(`查無代號 ${code}`);
+    if (prev === null || prev === undefined) prev = (oPrev ? oPrev.close : null) || (yh ? yh.prev : null) || price;
+    let labels = yh ? [...yh.labels] : [], values = yh ? [...yh.values] : [];
+    if (!values.length && official.length) { labels = official.map(r => r.date); values = official.map(r => r.close); }
+    const pos = {};
+    labels.forEach((d, i) => { pos[d] = i; });
+    for (const r of official) if (r.date in pos) values[pos[r.date]] = r.close;   // 用官方收盤價校正 Yahoo
+    if (dateS && values.length) {
+      if (labels[labels.length - 1] === dateS) values[values.length - 1] = price;
+      else if (dateS > labels[labels.length - 1]) { labels.push(dateS); values.push(price); }
+    }
+    return {code, symbol: code, name: (mis || {}).name || zhName || STOCK_ZH[code] || (yh || {}).name || "",
+      price, prev, high: hi, low: lo, volume: vol, hi52: (yh || {}).hi52 ?? null, lo52: (yh || {}).lo52 ?? null,
+      labels, values, src, asof: `${dateS} ${clock}`.trim()};
+  }
+  H.stock = async q => {
+    const code = String(q.code || "0050").trim().toUpperCase();
+    const rng = STOCK_RNG.includes(q.rng) ? q.rng : "3mo";
+    if (!/^[0-9A-Z]{4,8}$/.test(code)) throw new PhoneError("股票代號格式不正確");
+    const d = await cached(`stock:${code}:${rng}`, 20, async () => {
+      const errs = [], safe = p => p.catch(e => { errs.push(e); return null; });
+      const [mArr, official, yh] = await Promise.all([safe(misArr([code])), safe(twseRecent(code)), safe(yahoo(code, rng))]);
+      const mis = mArr ? parseMis(mArr, code) : null;
+      if (!(mis || (official && official.length) || yh)) throw new PhoneError(`查無代號 ${code}` + (errs.length ? `（${errs[0].message}）` : ""));
+      return buildStock(code, mis, official || [], yh, twseNames[code] || "");
+    }, {force: !!q.refresh, noStale: true});
+    return Object.assign({}, d, {asked: twNow().hms});
+  };
+  H.quotes = async q => {
+    const codes = [...new Set(String(q.codes || "").split(",").map(c => c.trim().toUpperCase()).filter(c => /^[0-9A-Z]{4,8}$/.test(c)))].slice(0, 80);
+    const out = {};
+    if (codes.length) {
+      Object.assign(out, await cached("quotes:" + codes.join(","), 20, async () => {
+        const o = {};
+        for (let i = 0; i < codes.length; i += 20) {
+          const part = codes.slice(i, i + 20);
+          for (const it of await misArr(part)) {
+            const c = it.c;
+            if (!part.includes(c) || !it.n) continue;
+            let price = pf(it.z);
+            const prev = pf(it.y);
+            if (price === null) price = pf(String(it.b || "").split("_")[0]) || prev;   // 盤中還沒成交 → 最佳買價／昨收
+            o[c] = {code: c, name: it.n, price, prev, high: pf(it.h), low: pf(it.l), volume: pf(it.v), time: it.t || "", market: it.ex === "tse" ? "上市" : "上櫃"};
+          }
+        }
+        return o;
+      }, {noStale: true}));
+    }
+    return {quotes: out, asked: twNow().hms};
   };
 
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
