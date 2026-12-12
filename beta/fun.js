@@ -15,7 +15,8 @@
   const pad2 = n => String(n).padStart(2, "0");
   // 號碼球：hit＝對中的號碼（紅框），zhit＝特別號／第二區有對中
   const balls = (nums, z, hit, zhit) => `<span class="balls">${(nums || []).map(n => `<span class="ball${Array.isArray(hit) && hit.includes(n) ? " hit" : ""}">${pad2(n)}</span>`).join("")}${z ? `<b class="plus">＋</b><span class="ball z${zhit ? " hit" : ""}">${pad2(z)}</span>` : ""}</span>`;
-  const img = u => (u ? `img?u=${encodeURIComponent(u)}` : "");
+  // 手機版：沒有電腦的 /img 代理 → PHONE.img（外殼帶 Referer 代抓、轉成 data 網址）
+  const img = u => (u ? (window.PHONE ? PHONE.img(u) : `img?u=${encodeURIComponent(u)}`) : "");
   const rnd = () => { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] / 4294967296; };
   async function ready(body) {   // 第一次打開：等舊版資料搬過來（最多 5 秒）
     if (L.S.funAt) return;

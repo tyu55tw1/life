@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.20";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.23";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -1797,6 +1797,371 @@
     return {quotes: out, asked: twNow().hms};
   };
 
+  // ── 附近美食（0.21，12/12）：daily.fetch_food／cuisine_zh／hours_zh＋api.api_food 照搬，用加油站那個 pois()（Photon → Overpass → Nominatim）。
+  //    同一位置（小數 3 位）＋範圍一天內共用；太少（< 8 家）自動放大到 2、5、8 公里 ──
+  const FOOD_KIND = {restaurant: "🍽️ 餐廳", fast_food: "🍔 速食小吃", cafe: "☕ 咖啡早午餐", food_court: "🏬 美食街", ice_cream: "🍦 冰品", bar: "🍺 酒吧"};
+  const CUISINE_ZH = {chinese: "中式", taiwanese: "台式", regional: "在地小吃", noodle: "麵食", breakfast: "早餐", bubble_tea: "手搖飲", tea: "茶飲",
+    coffee_shop: "咖啡", coffee: "咖啡", japanese: "日式", ramen: "拉麵", sushi: "壽司", korean: "韓式", thai: "泰式", vietnamese: "越南", malay: "馬來",
+    indian: "印度", italian: "義式", pizza: "披薩", burger: "漢堡", american: "美式", western: "西式", steak_house: "牛排", chicken: "雞肉",
+    fried_chicken: "炸雞", hot_pot: "火鍋", barbecue: "燒烤", dumpling: "水餃", seafood: "海鮮", vegetarian: "素食", vegan: "全素", dessert: "甜點",
+    ice_cream: "冰品", bakery: "麵包", sandwich: "三明治", rice: "飯類", beef_noodle: "牛肉麵", lunch_box: "便當", bento: "便當", fast_food: "速食",
+    cafe: "咖啡", soup: "湯品", porridge: "粥", curry: "咖哩", brunch: "早午餐"};
+  function cuisineZh(text) {   // OpenStreetMap 料理種類（英文、分號分隔）→ 中文；看不懂的英文不顯示
+    const out = [];
+    for (let c of String(text || "").split(/[;,]/)) {
+      c = c.trim();
+      const z = (Object.prototype.hasOwnProperty.call(CUISINE_ZH, c.toLowerCase()) && CUISINE_ZH[c.toLowerCase()]) || (c && !/^[A-Za-z_ -]+$/.test(c) ? c : "");
+      if (z && !out.includes(z)) out.push(z);
+    }
+    return out.join("、");
+  }
+  function hoursZh(text) {   // 「Mo-Fr 11:00-20:00; Sa off」→「一-五 11:00-20:00;六 休」
+    let t = String(text || "");
+    for (const [en, zh] of [["Mo", "一"], ["Tu", "二"], ["We", "三"], ["Th", "四"], ["Fr", "五"], ["Sa", "六"], ["Su", "日"],
+      ["PH", "國定假日"], ["off", "休"], ["closed", "休"], ["24/7", "24 小時"]]) t = t.split(en).join(zh);
+    return t.split("; ").join(";").split(", ").join("、");
+  }
+  const foodRows = (lat, lon, radius) => cached(`food:${lat},${lon},${radius}`, 86400, async () =>
+    (await pois(lat, lon, radius, Object.keys(FOOD_KIND))).filter(r => r.name).map(r => Object.assign({}, r,
+      {kind: r.tags.amenity || "", cuisine: r.tags.cuisine || "", hours: r.tags.opening_hours || ""})));
+  H.food = async q => {
+    const lat = pf(q.lat), lon = pf(q.lon);
+    if (lat == null || lon == null || Math.abs(lat) > 90 || Math.abs(lon) > 180) throw new PhoneError("沒有位置:請按「用我的位置」或到設定把「家」設好");
+    const radius = Math.max(300, Math.min(8000, Math.trunc(pf(q.r, 800))));
+    let kinds = String(q.kinds || "").split(",").filter(k => k in FOOD_KIND);
+    if (!kinds.length) kinds = Object.keys(FOOD_KIND);
+    const nearby = async r_ => {
+      const seen = new Set();
+      return (await foodRows(pyRound(lat * 1000) / 1000, pyRound(lon * 1000) / 1000, r_)).filter(x => kinds.includes(x.kind))
+        .filter(x => !seen.has(x.name) && seen.add(x.name));
+    };
+    let used = radius, rows = await nearby(radius);
+    for (const bigger of [2000, 5000, 8000]) {
+      if (rows.length >= 8 || bigger <= used) continue;
+      used = bigger; rows = await nearby(bigger);
+    }
+    return {used, radius, rows: rows.slice(0, 150).map(x => ({name: x.name, kind: x.kind, kind_zh: FOOD_KIND[x.kind] || "", dist: x.dist,
+      lat: x.lat, lon: x.lon, cuisine: cuisineZh(x.cuisine), hours: hoursZh(x.hours)}))};
+  };
+
+  // ── 圖片（0.22，12/12）：商品圖、電影海報、漫畫封面有防盜連（webtoons 的圖沒帶它的 Referer 會 403）。電腦版是 /img 代理，
+  //    手機版 fun.js 的 img() 改呼叫這裡：先給透明圖（#lp編號），畫面放上去後外殼帶 Referer 代抓（base64）換成 data 網址，記憶體留 200 張 ──
+  const IMG_HOSTS = ["pchome.com.tw", "momoshop.com.tw", "yimg.com", "rimg.com.tw", "ruten.com.tw", "shopee.tw", "susercontent.com",
+    "atmovies.com.tw", "pstatic.net", "webtoons.com"];
+  const BLANK = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const IMGS = new Map(), imgWant = {};
+  let imgSeq = 0, imgBusy = 0;
+  const imgQ = [];
+  function img(u) {
+    if (IMGS.has(u)) return IMGS.get(u);
+    let host = "";
+    try { host = new URL(u).hostname.toLowerCase(); } catch (e) { return ""; }
+    if (!(B() && B().http) || !IMG_HOSTS.some(h => host === h || host.endsWith("." + h))) return u;   // 瀏覽器測試、其他網站：直接連
+    imgWant[++imgSeq] = u;
+    return `${BLANK}#lp${imgSeq}`;
+  }
+  async function imgLoad(u) {
+    const host = new URL(u).hostname;
+    const ref = host.endsWith("atmovies.com.tw") ? "https://www.atmovies.com.tw/" : /pstatic|webtoons/.test(host) ? "https://www.webtoons.com/" : "https://www.google.com/";
+    const r = await http(u, {timeout: 15000, headers: {Referer: ref, "X-Want": "base64"}});
+    if (r.status >= 400 || !r.b64 || !r.body) throw new PhoneError("圖片抓不到");
+    const b = r.body, mime = b.startsWith("/9j/") ? "image/jpeg" : b.startsWith("iVBOR") ? "image/png" : b.startsWith("R0lG") ? "image/gif" : b.startsWith("UklGR") ? "image/webp" : "image/jpeg";
+    const d = `data:${mime};base64,${b}`;
+    IMGS.set(u, d);
+    if (IMGS.size > 200) IMGS.delete(IMGS.keys().next().value);
+    return d;
+  }
+  function imgPump() {
+    while (imgBusy < 4 && imgQ.length) {
+      const el = imgQ.shift(), m = /#lp(\d+)$/.exec(el.getAttribute("src") || ""), u = m && imgWant[m[1]];
+      if (!u) continue;
+      imgBusy++;
+      (IMGS.has(u) ? Promise.resolve(IMGS.get(u)) : imgLoad(u))
+        .then(d => { if (el.getAttribute("src").endsWith("#lp" + m[1])) el.src = d; })
+        .catch(() => { el.style.visibility = "hidden"; })
+        .finally(() => { imgBusy--; imgPump(); });
+    }
+  }
+  if (typeof MutationObserver !== "undefined") new MutationObserver(() => {
+    for (const el of document.querySelectorAll('img[src*="#lp"]:not([data-lp])')) { el.dataset.lp = 1; imgQ.push(el); }
+    imgPump();
+  }).observe(document, {childList: true, subtree: true});
+
+  // ── 漫畫追更（0.22）：daily.feed_url／fetch_feed＋api.api_comic_add／comic_feeds／comic_search 照搬。WEBTOON 沒有 CORS → 外殼代查；
+  //    每部 RSS 30 分鐘、搜尋 1 小時 ──
+  function feedUrl(link) {   // WEBTOON 作品頁／某一話的網址 → 這部作品的 RSS；其他網址原樣當 RSS
+    let u;
+    try { u = new URL(link.trim()); } catch (e) { return link.trim(); }
+    if (!u.host.includes("webtoons.com")) return link.trim();
+    const tn = u.searchParams.get("title_no") || "", parts = u.pathname.split("/").filter(p => p);
+    if (!tn || parts.length < 3) throw new PhoneError("看不懂這個 WEBTOON 網址,請貼作品的目錄頁(網址裡有 title_no=)");
+    return `https://www.webtoons.com/${parts[0]}/${parts[1]}/${parts[2]}/rss?title_no=${tn}`;
+  }
+  function rssDate(s) {   // 「Wed, 29 Jul 2026 13:00:21 GMT」或「週三, 29 7月 2026 13:00:21 GMT」→ 台灣時間「YYYY-MM-DD HH:MM」
+    let t = /^[A-Za-z]{3},/.test(s || "") || /^\d{1,2} [A-Za-z]{3} \d{4}/.test(s || "") ? Date.parse(s) : NaN;
+    if (isNaN(t)) {
+      const m = /(\d{1,2})\s+(\d{1,2})月\s+(\d{4})\s+(\d{1,2}):(\d{2})/.exec(s || "");
+      if (!m) return "";
+      t = Date.UTC(+m[3], m[2] - 1, +m[1], +m[4], +m[5]);
+    }
+    const d = new Date(t + 8 * 3600000), z = n => String(n).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${z(d.getUTCMonth() + 1)}-${z(d.getUTCDate())} ${z(d.getUTCHours())}:${z(d.getUTCMinutes())}`;
+  }
+  const feed = (url, force) => cached("feed:" + url, 1800, async () => {
+    const r = await http(url, {timeout: 20000, headers: {"User-Agent": "Mozilla/5.0"}});
+    if (r.status >= 400) throw new PhoneError(`漫畫網站暫時有問題（HTTP ${r.status}），等一下再試`);
+    const ch = (/<channel\b[^>]*>([\s\S]*)<\/channel>/.exec(r.body) || [])[1];
+    if (ch === undefined) throw new PhoneError("這個網址不是漫畫的更新資料(RSS)");
+    const items = ch.match(/<item\b[^>]*>[\s\S]*?<\/item>/g) || [], head = ch.replace(/<item\b[^>]*>[\s\S]*?<\/item>/g, "");
+    const imgBlk = (/<image\b[^>]*>([\s\S]*?)<\/image>/.exec(head) || ["", ""])[1];
+    return {title: rssText(head, "title"), link: rssText(head, "link"), cover: rssText(imgBlk, "url"),
+      items: items.slice(0, 8).map(it => ({title: rssText(it, "title"), link: rssText(it, "link"), date: rssDate(rssText(it, "pubDate"))}))};
+  }, {force});
+  H.comic_add = async q => {
+    const link = String(q.link || "").trim();
+    if (!/^https?:\/\//.test(link)) throw new PhoneError("請貼作品的網址(https:// 開頭)");
+    // CANVAS(投稿)作品的目錄是 /canvas/…,但 RSS 要用 /challenge/…(canvas 的 RSS 網址會回 500)
+    const rss = feedUrl(link).replace(/(webtoons\.com\/[^/]+)\/canvas\//, "$1/challenge/");
+    const f = await feed(rss);
+    return {rss, title: f.title, link: f.link, cover: f.cover, items: f.items};
+  };
+  H.comic_feeds = async (q, b) => {
+    b = b || {};
+    const rss = (b.rss || []).filter(r => typeof r === "string" && r.startsWith("http")).slice(0, 40);
+    const got = await Promise.all(rss.map(u => Promise.race([feed(u, !!b.refresh).then(f => ({title: f.title, link: f.link, cover: f.cover, items: f.items})),
+      new Promise(res => setTimeout(() => res(null), 20000))]).catch(() => null)));
+    const feeds = {};
+    rss.forEach((u, i) => { feeds[u] = got[i]; });
+    return {feeds, time: twClock().hm};
+  };
+  H.comic_search = async q => {
+    const kw = String(q.q || "").trim().slice(0, 40);
+    if (!kw) throw new PhoneError("請輸入作品名稱");
+    const rows = await cached("wts:" + kw, 3600, async () => {
+      const r = await http(`https://www.webtoons.com/zh-hant/search?keyword=${encodeURIComponent(kw)}`, {timeout: 20000,
+        headers: {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36", "Accept-Language": "zh-TW"}});
+      if (r.status >= 400) throw new PhoneError(`漫畫網站暫時有問題（HTTP ${r.status}），等一下再試`);
+      const out = [], seen = new Set();
+      for (const [, link, inner] of r.body.matchAll(/<li>\s*<a href="(https:\/\/www\.webtoons\.com\/zh-hant\/[^"]+\/list\?title_no=\d+)"([\s\S]*?)<\/a>/g)) {
+        if (seen.has(link)) continue;
+        seen.add(link);
+        const im = /<img src="([^"]+)"/.exec(inner), tt = /<strong class="title">([\s\S]*?)<\/strong>/.exec(inner), au = /<div class="author">([\s\S]*?)<\/div>/.exec(inner);
+        out.push({link: unHtml(link), title: tt ? unHtml(tt[1].replace(/<[^>]+>/g, "").trim()) : "", author: au ? unHtml(au[1].replace(/<[^>]+>/g, "").trim()) : "",
+          cover: im ? unHtml(im[1]) : "", canvas: link.includes("/canvas/")});
+      }
+      return out.slice(0, 30);
+    });
+    return {rows};
+  };
+
+  // ── 電影時刻（0.23，12/12）：core.parse_cinemas／parse_schedule／build_index／is_past＋api.api_mv_* 照搬。開眼電影網沒有 CORS → 外殼代查。
+  //    電腦版用 BeautifulSoup 走整棵樹，手機版用瀏覽器的 DOMParser 走一樣的順序（node 測試用 linkedom）。網頁 5 分鐘、整區掃描 5 分鐘 ──
+  const MV_BASE = "https://www.atmovies.com.tw";
+  const MV_REGIONS = Object.values((window.LIFE_META || {}).mv_regions || {});
+  const MV_RATINGS = (window.LIFE_META || {}).ratings || {};
+  const CINEMA_HREF = /\/showtime\/(t[0-9a-z]+)\/(a\d+)\/?(?:\?.*)?$/i, FILM_HREF = /\/movie\/(f[a-z]{3}\d{5,})\/?/i, RATING_IMG = /cer_([A-Za-z0-9]+)\.gif/;
+  const MV_DATE = /^(\d{4})\/(\d{1,2})\/(\d{1,2})\s*[(（]\s*([一二三四五六日])\s*[)）]/, MV_TIME = /^\d{1,2}:\d{2}$/, MV_DUR = /片長[:：]\s*(\d+)\s*分/;
+  const MV_UPD = /更新時間[:：]\s*(\d{4}\/\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2})/;
+  function mvDoc(html) {   // core._clean_soup
+    const d = new window.DOMParser().parseFromString(html, "text/html");
+    d.querySelectorAll("script,style,noscript,select,option").forEach(e => e.remove());
+    return d;
+  }
+  function walk(n, fn) { fn(n); for (const c of n.childNodes) walk(c, fn); }   // soup.descendants 的順序
+  function strs(n) { const out = []; walk(n, x => { if (x.nodeType === 3) { const s = x.data.trim(); if (s) out.push(s); } }); return out; }   // stripped_strings
+  const gtext = (n, sep = "") => strs(n).join(sep);
+  const urljoin = (u, base = MV_BASE) => { try { return new URL(u, base).href; } catch (e) { return u; } };
+  function parseCinemas(html) {
+    const doc = mvDoc(html), out = [], seen = new Set();
+    let arrow = null;
+    walk(doc, a => {
+      if (a.nodeType === 3) { if (a.data.includes("▼")) arrow = a.data; return; }
+      if (a.nodeType !== 1 || a.localName !== "a") return;
+      const hm = CINEMA_HREF.exec(a.getAttribute("href") || "");
+      if (!hm) return;
+      const name = gtext(a);
+      if (!name || seen.has(hm[1])) return;
+      seen.add(hm[1]);
+      let group = "";
+      if (arrow !== null) { const g = arrow.trim().replace(/▼/g, "").trim(); if (g.length > 0 && g.length <= 12) group = g; }
+      let address = "", phone = "", site = "", ticket = "";
+      const li = a.parentElement && a.parentElement.closest("li");
+      if (li && [...li.querySelectorAll("a[href]")].filter(x => CINEMA_HREF.test(x.getAttribute("href"))).length === 1) {
+        for (const x of li.querySelectorAll("a[href]")) {
+          const lt = gtext(x);
+          if (lt === "網站") site = urljoin(x.getAttribute("href"));
+          else if (lt.includes("訂票")) ticket = urljoin(x.getAttribute("href"));
+        }
+        const rest = strs(li).filter(s => !["網站", "地圖", "網路訂票", name].includes(s));
+        if (rest.length) address = rest[0];
+        if (rest.length > 1) phone = rest[1];
+      }
+      out.push({cid: hm[1], area: hm[2], name, group, address, phone, site, ticket});
+    });
+    return out;
+  }
+  function parseSchedule(html) {   // → {days: [{key, short, shows: [{film_id, title, rating, duration, poster, sessions: [{label, times}]}]}], updated}
+    const doc = mvDoc(html), um = MV_UPD.exec(gtext(doc, " ")), days = [];
+    let day = null, cur = null;
+    const startDay = (key, short) => { if (day && day.key === key) return; day = {key, short, blocks: []}; days.push(day); cur = null; };
+    walk(doc, tag => {
+      if (tag.nodeType === 3) {   // 場次時間：不論包在哪種標籤都抓
+        if (cur) { const norm = tag.data.trim().replace(/：/g, ":"); if (MV_TIME.test(norm)) { const [h, m] = norm.split(":"); cur.times.push(`${String(+h).padStart(2, "0")}:${m}`); } }
+        return;
+      }
+      if (tag.nodeType !== 1) return;
+      const name = tag.localName;
+      if (name === "img") {
+        if (cur) for (const k of ["src", "data-src", "data-original", "data-lazy-src", "data-lazy"]) {
+          const src = tag.getAttribute(k) || "", rm = RATING_IMG.exec(src);
+          if (rm && !cur.rating && rm[1] in MV_RATINGS) cur.rating = rm[1];
+          if (!cur.poster && !rm && /\/photo\d*\//.test(src)) cur.poster = urljoin(src);
+        }
+        return;
+      }
+      let text = gtext(tag, " ");
+      const href = tag.getAttribute("href") || "";
+      if (!text && name === "a" && FILM_HREF.test(href)) { const im = tag.querySelector("img"); text = (tag.getAttribute("title") || (im ? im.getAttribute("alt") : "") || "").trim(); }
+      if (!text) return;
+      if (text.length <= 30 && !["a", "html", "body"].includes(name)) {
+        const dm = MV_DATE.exec(text);
+        if (dm) { startDay(`${dm[1]}/${String(+dm[2]).padStart(2, "0")}/${String(+dm[3]).padStart(2, "0")}`, `${+dm[2]}/${+dm[3]} (${dm[4]})`); return; }
+      }
+      if (name === "a") {
+        const fm = FILM_HREF.exec(href);
+        if (fm) {
+          if (/^(\/|http|movie\/)/.test(text) || text.includes("其他戲院")) return;
+          if (cur && cur.film_id === fm[1] && !cur.times.length) return;
+          if (!day) { const t = new Date(Date.now() + 8 * 3600000); startDay(twNow().ymd, `${t.getUTCMonth() + 1}/${t.getUTCDate()} (${"日一二三四五六"[t.getUTCDay()]})`); }
+          cur = {film_id: fm[1], title: text, rating: "", duration: 0, poster: "", labels: [], times: []};
+          day.blocks.push(cur);
+          return;
+        }
+      }
+      if (!cur || MV_TIME.test(text.replace(/：/g, ":"))) return;
+      if (name === "li" && !tag.querySelector("li,ul")) {
+        if ([...tag.querySelectorAll("a[href]")].some(x => FILM_HREF.test(x.getAttribute("href")))) return;
+        const dm = MV_DUR.exec(text);
+        if (dm) { cur.duration = +dm[1]; return; }
+        if (text.includes("其他戲院")) return;
+        if (!cur.times.length && text.length <= 30) cur.labels.push(text);
+      }
+    });
+    const out = [];
+    for (const d of days) {
+      const shows = new Map();
+      for (const b of d.blocks) {
+        if (!b.times.length) continue;
+        let s = shows.get(b.film_id);
+        if (!s) shows.set(b.film_id, s = {film_id: b.film_id, title: b.title, rating: "", duration: 0, poster: "", sessions: []});
+        s.rating = s.rating || b.rating; s.duration = s.duration || b.duration; s.poster = s.poster || b.poster;
+        s.sessions.push({label: b.labels.join(" · "), times: b.times});
+      }
+      if (shows.size) out.push({key: d.key, short: d.short, shows: [...shows.values()]});
+    }
+    return {days: out, updated: um ? um[1] : ""};
+  }
+  const mvHtml = (url, force) => cached("mvh:" + url, 300, async () => {
+    const r = await http(url, {timeout: 20000, headers: Object.assign({Referer: MV_BASE + "/"}, force ? {"Cache-Control": "no-cache", Pragma: "no-cache"} : {})});
+    if (r.status >= 400) throw new PhoneError(`開眼電影網暫時有問題（HTTP ${r.status}），等一下再試`);
+    return r.body;
+  }, {force});
+  const mvCinemas = async code => parseCinemas(await mvHtml(`${MV_BASE}/showtime/${code}/`));
+  const mvSchedule = async (cid, area, force) => parseSchedule(await mvHtml(`${MV_BASE}/showtime/${cid}/${area}/`, force));
+  // 營業日：凌晨 0～5 點還算前一天（網站也把午夜場列在前一天）
+  const bizNow = () => { const t = new Date(Date.now() + 2 * 3600000), z = n => String(n).padStart(2, "0"), h = new Date(Date.now() + 8 * 3600000);
+    return {day: `${t.getUTCFullYear()}/${z(t.getUTCMonth() + 1)}/${z(t.getUTCDate())}`, mins: h.getUTCHours() * 60 + h.getUTCMinutes() + (h.getUTCHours() < 6 ? 1440 : 0)}; };
+  const mvMins = t => { const [h, m] = t.split(":").map(Number); return h * 60 + m + (h < 6 ? 1440 : 0); };
+  const isPast = (dayKey, hhmm, bz) => (dayKey !== bz.day ? dayKey < bz.day : mvMins(hhmm) < bz.mins);
+  const nextStart = (sessions, day, bz) => { let b = 1e6; for (const s of sessions) for (const t of s.times) if (!isPast(day, t, bz)) b = Math.min(b, mvMins(t)); return b; };
+  function sessJson(sessions, day, bz) {
+    const nxt = day === bz.day ? nextStart(sessions, day, bz) : null;
+    return sessions.map(s => ({label: s.label, times: s.times.map(t => [t, isPast(day, t, bz) ? "past" : mvMins(t) === nxt ? "next" : ""])}));
+  }
+  const cinemaJson = c => ({cid: c.cid, area: c.area, name: c.name, address: c.address || "", phone: c.phone || "", site: c.site || "", ticket: c.ticket || "",
+    url: `${MV_BASE}/showtime/${c.cid}/${c.area}/`});
+  const poster = (fid, u) => (u && u.startsWith("//") ? "https:" + u : (u || "").replace("http://", "https://")) || `${MV_BASE}/photo101/${fid}/pl_${fid}.jpg`;
+  const filmUrl = fid => `${MV_BASE}/movie/${fid}/`;
+  const strCmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  H.mv_cinemas = async q => {
+    const code = q.region || "a02";
+    if (!MV_REGIONS.includes(code)) throw new PhoneError("沒有這個地區");
+    return {rows: (await mvCinemas(code)).map(cinemaJson)};
+  };
+  H.mv_sched = async q => {
+    const cid = q.cid || "", area = q.area || "", name = q.name || "";
+    if (!/^t[0-9a-z]+$/i.test(cid) || !/^a\d+$/.test(area)) throw new PhoneError("沒有這間戲院");
+    const sch = await mvSchedule(cid, area, !!q.refresh), bz = bizNow();
+    return {cinema: cinemaJson({cid, area, name}), updated: sch.updated, days: sch.days.map(d => ({key: d.key, short: d.short,
+      shows: d.shows.map(s => [nextStart(s.sessions, d.key, bz), s]).sort((a, b) => a[0] - b[0] || strCmp(a[1].title, b[1].title)).map(([ns, s]) => ({
+        fid: s.film_id, title: s.title, rating: s.rating, dur: s.duration, poster: poster(s.film_id, s.poster), url: filmUrl(s.film_id),
+        done: ns >= 1e6, sessions: sessJson(s.sessions, d.key, bz)}))})), ratings: MV_RATINGS};
+  };
+  const mvScan = code => cached("mvscan:" + code, 300, async () => {   // 整區每間戲院的場次（同時最多 4 間，太多會被網站限流）
+    const cs = await mvCinemas(code), res = new Array(cs.length).fill(null);
+    let i = 0;
+    await Promise.all([0, 1, 2, 3].map(async () => { while (i < cs.length) { const k = i++; try { res[k] = await mvSchedule(cs[k].cid, cs[k].area); } catch (e) { res[k] = null; } } }));
+    const ok = {};
+    cs.forEach((c, k) => { if (res[k]) ok[c.cid] = res[k]; });
+    return {res: ok, failed: cs.filter((c, k) => !res[k]).map(c => c.name), cs};
+  });
+  function buildIndex(res) {
+    const idx = new Map();
+    for (const [cid, sch] of Object.entries(res)) for (const day of sch.days) for (const sh of day.shows) {
+      let f = idx.get(sh.film_id);
+      if (!f) idx.set(sh.film_id, f = {film_id: sh.film_id, title: sh.title, rating: "", duration: 0, poster: "", by: {}});
+      f.rating = f.rating || sh.rating; f.duration = f.duration || sh.duration; f.poster = f.poster || sh.poster;
+      (f.by[cid] = f.by[cid] || {})[day.key] = sh.sessions;
+    }
+    return idx;
+  }
+  H.mv_films = async q => {
+    const {res, failed} = await mvScan(q.region || "a02");
+    const films = [...buildIndex(res).values()].sort((a, b) => Object.keys(b.by).length - Object.keys(a.by).length || strCmp(a.title, b.title));
+    return {rows: films.map(f => ({fid: f.film_id, title: f.title, rating: f.rating, dur: f.duration, poster: poster(f.film_id, f.poster), url: filmUrl(f.film_id),
+      n: Object.keys(f.by).length})), failed};
+  };
+  H.mv_film = async q => {
+    const code = q.region || "a02", fid = q.fid || "", {res, cs} = await mvScan(code), f = buildIndex(res).get(fid);
+    if (!f) throw new PhoneError("這部電影現在沒有場次");
+    const cmap = {};
+    for (const c of cs) cmap[c.cid] = c;
+    const bz = bizNow(), shorts = {};
+    for (const s of Object.values(res)) for (const d of s.days) shorts[d.key] = d.short;
+    const days = [...new Set(Object.values(f.by).flatMap(m => Object.keys(m)))].sort();
+    return {film: {fid: f.film_id, title: f.title, rating: f.rating, dur: f.duration, poster: poster(f.film_id, f.poster), url: filmUrl(f.film_id)},
+      days: days.map(day => ({key: day, short: shorts[day] || day,
+        rows: Object.entries(f.by).filter(([cid, m]) => day in m && cid in cmap).map(([cid, m]) => [nextStart(m[day], day, bz), cid])
+          .sort((a, b) => a[0] - b[0] || strCmp(a[1], b[1]))
+          .map(([ns, cid]) => ({cinema: cinemaJson(cmap[cid]), done: ns >= 1e6, sessions: sessJson(f.by[cid][day], day, bz)}))})), ratings: MV_RATINGS};
+  };
+  H.mv_now = async q => {
+    const code = q.region || "a02", hrs = Math.max(1, Math.min(6, Math.trunc(pf(q.hrs, 2))));
+    const only = new Set(String(q.cids || "").split(",").filter(c => c)), kw = String(q.q || "").trim().toLowerCase();
+    const {res, failed, cs} = await mvScan(code), cmap = {};
+    for (const c of cs) cmap[c.cid] = c;
+    const bz = bizNow(), items = [];
+    for (const [cid, sch] of Object.entries(res)) {
+      const c = cmap[cid];
+      if (!c || (only.size && !only.has(cid))) continue;
+      for (const d of sch.days) {
+        if (d.key !== bz.day) continue;
+        for (const sh of d.shows) {
+          if (kw && !sh.title.toLowerCase().includes(kw) && !c.name.toLowerCase().includes(kw)) continue;
+          for (const s of sh.sessions) for (const t of s.times) {
+            const m = mvMins(t);
+            if (!isPast(bz.day, t, bz) && m - bz.mins <= hrs * 60) items.push([m, t, sh, s.label, c]);
+          }
+        }
+      }
+    }
+    items.sort((a, b) => a[0] - b[0] || strCmp(a[2].title, b[2].title) || strCmp(a[4].name, b[4].name));
+    const z = n => String(n).padStart(2, "0");
+    return {failed, count: items.length, rows: items.slice(0, 300).map(([m, t, sh, lab, c]) => ({t, wait: m - bz.mins, title: sh.title, url: filmUrl(sh.film_id),
+      label: lab, cinema: c.name, cid: c.cid, ticket: c.ticket, rating: sh.rating,
+      end: sh.duration ? `${z(Math.floor((m + sh.duration) / 60) % 24)}:${z((m + sh.duration) % 60)}` : ""}))};
+  };
+
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
   async function api(name, params = null, body = undefined) {
@@ -1843,6 +2208,6 @@
     UI.toast(B() ? "手機上還沒裝「公車手機版」" : "要在生活助手 App 裡才能打開公車 App");
   }
 
-  window.PHONE = {PV, IS_BETA, keys, setKeys, http, getJson, tdx, cached, clearCache, api, unlock, importOld, openBus, PhoneError,
+  window.PHONE = {PV, IS_BETA, keys, setKeys, http, getJson, tdx, cached, img, clearCache, api, unlock, importOld, openBus, PhoneError,
     shellVer: () => (B() && B().ver ? B().ver() : "")};
 })();
