@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.23";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.25";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -2160,6 +2160,456 @@
     return {failed, count: items.length, rows: items.slice(0, 300).map(([m, t, sh, lab, c]) => ({t, wait: m - bz.mins, title: sh.title, url: filmUrl(sh.film_id),
       label: lab, cinema: c.name, cid: c.cid, ticket: c.ticket, rating: sh.rating,
       end: sh.duration ? `${z(Math.floor((m + sh.duration) / 60) % 24)}:${z((m + sh.duration) % 60)}` : ""}))};
+  };
+
+  // ── 比價（0.24，12/12）：shop.py（compare／analyze／summary／same_product_groups／search_links）＋api.api_shop 照搬。
+  //    四個平台都沒有 CORS → 外殼代查（User-Agent 跟電腦版一樣）；同一組關鍵字＋平台 10 分鐘內共用。蝦皮會擋，電腦版也只給搜尋連結 ──
+  const SHOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+  const SHOP_H = {"User-Agent": SHOP_UA, Accept: "application/json, text/plain, */*", "Accept-Language": "zh-TW,zh;q=0.9"};
+  const PLATFORMS = ["PChome 24h", "momo 購物網", "Yahoo購物中心", "露天拍賣"];
+  const qs = o => new URLSearchParams(o).toString();
+  const toPrice = v => { const m = /\d[\d,]*(?:\.\d+)?/.exec(String(v ?? "").split("(")[0]); return m ? parseFloat(m[0].replace(/,/g, "")) : null; };
+  const num2 = v => { const s = String(v ?? "").replace(/,/g, "").replace(/^[() ]+|[() ]+$/g, "").trim(); if (!s) return null; const x = Number(s); return isNaN(x) ? null : x; };   // shop._num
+  const comma0 = n => Math.round(n).toLocaleString("en-US");
+  const shopItem = (platform, title, price, url, img = "", credit = "", o = {}) => ({platform, title, price, url, img: img || "", credit, sold: o.sold ?? null,
+    sold_text: o.sold_text || (o.sold ? `已售 ${comma0(o.sold)}` : ""), rating: o.rating ?? null, reviews: o.reviews ?? null,
+    orig: o.orig && o.orig > price ? o.orig : null, ship: o.ship ?? null});
+  function rawJson(s, i) {   // json.JSONDecoder().raw_decode：從 i 開始讀一個完整的 JSON 值
+    const open = s[i], close = open === "[" ? "]" : open === "{" ? "}" : null;
+    if (!close) throw new Error("不是 JSON");
+    let depth = 0, inStr = false;
+    for (let k = i; k < s.length; k++) {
+      const c = s[k];
+      if (inStr) { if (c === "\\") k++; else if (c === '"') inStr = false; continue; }
+      if (c === '"') inStr = true;
+      else if (c === "[" || c === "{") depth++;
+      else if (c === "]" || c === "}") { if (--depth === 0) return JSON.parse(s.slice(i, k + 1)); }
+    }
+    throw new Error("JSON 沒有結尾");
+  }
+  async function shopGet(url, headers) {
+    const r = await http(url, {timeout: 12000, headers});
+    if (r.status >= 400) throw new PhoneError(`HTTP ${r.status}`);
+    return r.body;
+  }
+  async function searchPchome(kw, limit = 40) {
+    let last = null;
+    for (const base of ["https://ecshweb.pchome.com.tw/search/v4.3/all/results", "https://ecshweb.pchome.com.tw/search/v3.3/all/results"]) {
+      try {   // 新舊兩版欄位大小寫不同，都支援
+        const j = JSON.parse(await shopGet(`${base}?${qs({q: kw, page: 1, sort: "rnk/dc"})}`, SHOP_H)), out = [];
+        for (const p of (j.Prods || j.prods || []).slice(0, limit)) {
+          const g = k => (p[k] != null ? p[k] : p[k[0].toLowerCase() + k.slice(1)]);
+          const name = g("Name"), pid = g("Id"), price = toPrice(g("Price"));
+          if (name && pid && price) {
+            const pic = g("PicS") || g("PicB") || "";
+            out.push(shopItem("PChome 24h", name, price, `https://24h.pchome.com.tw/prod/${pid}`, pic.startsWith("/") ? "https://img.pchome.com.tw/cs" + pic : pic,
+              "✅ 官方直營", {rating: num2(g("ratingValue")), reviews: num2(g("reviewCount")), orig: toPrice(g("OriginPrice"))}));
+          }
+        }
+        if (out.length) return out;
+      } catch (e) { last = e; }
+    }
+    if (last) throw last;
+    return [];
+  }
+  async function searchMomo(kw, limit = 40) {   // momo 的搜尋 API 會擋，讀搜尋頁裡內嵌的商品資料
+    const t = (await shopGet(`https://www.momoshop.com.tw/search/searchShop.jsp?${qs({keyword: kw})}`,
+      {"User-Agent": SHOP_UA, "Accept-Language": "zh-TW,zh;q=0.9", Referer: "https://www.momoshop.com.tw/"})).split('\\"').join('"');
+    const i = t.indexOf('"goodsInfoList":[');
+    if (i < 0) throw new PhoneError("momo 頁面沒有商品資料(可能被擋)");
+    const out = [];
+    for (const g of rawJson(t, i + '"goodsInfoList":'.length).slice(0, limit)) {
+      const name = g.goodsName, code = g.goodsCode, price = toPrice(g.SALE_PRICE) || toPrice(String(g.goodsPrice ?? "").replace(/\$/g, ""));
+      if (!(name && code && price)) continue;
+      const orig = toPrice((((g.marketPriceModel || {}).basePrice) || {}).price);
+      const sales = g.totalSalesInfo && typeof g.totalSalesInfo === "object" && !Array.isArray(g.totalSalesInfo) ? (g.totalSalesInfo.text || "") : "";
+      const img = g.imgUrl || "";
+      out.push(shopItem("momo 購物網", name, price, `https://www.momoshop.com.tw/goods/GoodsDetail.jsp?i_code=${code}`, img.startsWith("http") ? img : "",
+        "✅ momo 平台", {rating: num2(g.rating), reviews: num2(g.ratingTimes), orig, sold_text: sales.split("總銷量").join("已售 ")}));
+    }
+    return out;
+  }
+  async function searchYahoo(kw, limit = 40) {   // Yahoo購物中心：讀搜尋頁裡內嵌的商品 JSON
+    const t = await shopGet(`https://tw.buy.yahoo.com/search/product?${qs({p: kw})}`, {"User-Agent": SHOP_UA, "Accept-Language": "zh-TW"});
+    const seen = new Set(), out = [];
+    for (const m of t.matchAll(/\{"ec_property"/g)) {
+      let o;
+      try { o = rawJson(t, m.index); } catch (e) { continue; }
+      const pid = o.ec_productid, title = o.ec_title, price = num2(o.ec_price);
+      if (!(pid && title && price) || seen.has(pid)) continue;
+      seen.add(pid);
+      const store = o.ec_storename || "";
+      out.push(shopItem("Yahoo購物中心", title, price, o.ec_item_url || `https://tw.buy.yahoo.com/gdsale/gdinfo.asp?gdid=${pid}`, o.ec_image,
+        store === "自營" ? "✅ Yahoo 自營" : `🏬 ${store || "商店"}`, {sold: num2(o.ec_total_sales_count) || null, rating: num2(o.ec_quality_rating),
+          reviews: num2(o.ec_rating_count), orig: num2(o.ec_listprice)}));
+      if (out.length >= limit) break;
+    }
+    if (!out.length) throw new PhoneError("Yahoo 頁面沒有商品資料");
+    return out;
+  }
+  async function searchRuten(kw, limit = 30) {   // 露天：先搜商品編號，再一次取回明細；信用良好＝有 10 筆以上成交
+    const j = JSON.parse(await shopGet(`https://rtapi.ruten.com.tw/api/search/v3/index.php/core/prod?${qs({q: kw, type: "direct", sort: "rnk/dc", offset: 1, limit: 60})}`, SHOP_H));
+    const ids = (j.Rows || []).filter(x => x.Id).map(x => x.Id);
+    if (!ids.length) return [];
+    const out = [];
+    for (const p of JSON.parse(await shopGet(`https://rtapi.ruten.com.tw/api/prod/v2/index.php/prod?${qs({id: ids.slice(0, 60).join(",")})}`, SHOP_H)) || []) {
+      const rng = p.PriceRange || [], price = rng.length ? num2(rng[0]) : null, sold = num2(p.SoldQty) || 0;
+      if (!(p.ProdName && price) || p.StockStatus === 0 || sold < 10) continue;
+      const img = p.Image || "";
+      out.push(shopItem("露天拍賣", p.ProdName, price, `https://www.ruten.com.tw/item/show?${p.ProdId}`, img.startsWith("/") ? "https://gcs.rimg.com.tw" + img : img,
+        `🛍️ 露天賣家・已售 ${comma0(sold)}`, {sold: sold || null, ship: num2(p.ShippingCost)}));
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+  const SHOP_FN = {"PChome 24h": searchPchome, "momo 購物網": searchMomo, "Yahoo購物中心": searchYahoo, "露天拍賣": searchRuten};
+  const ACCESSORY_WORDS = ["保護殼", "手機殼", "保護套", "皮套", "殼", "保護貼", "玻璃貼", "鋼化", "膜", "充電線", "傳輸線", "轉接頭", "充電器",
+    "支架", "腳架", "滑鼠墊", "鼠墊", "收納", "包", "替換", "配件", "適用", "相容", "副廠", "貼紙", "掛繩", "清潔",
+    "耗材", "濾網", "刷頭", "墨水", "碳粉", "腕托", "按鍵帽", "鍵帽", "專用", "內鍋", "內膽", "鍋蓋", "上蓋", "零件", "濾芯", "電池", "吸頭", "集塵", "延長管", "替芯", "補充"];
+  const ALIAS = {};
+  for (const g of [["羅技", "logitech"], ["蘋果", "apple"], ["任天堂", "nintendo"], ["三星", "samsung"], ["索尼", "sony"], ["小米", "xiaomi", "mi"],
+    ["華碩", "asus"], ["宏碁", "acer"], ["微軟", "microsoft"], ["戴森", "dyson"], ["飛利浦", "philips"], ["松下", "panasonic", "國際牌"],
+    ["日立", "hitachi"], ["象印", "zojirushi"], ["虎牌", "tiger"], ["膳魔師", "thermos"], ["聲寶", "sampo"], ["大同", "tatung"],
+    ["惠普", "hp"], ["聯想", "lenovo"], ["技嘉", "gigabyte"], ["微星", "msi"], ["雷蛇", "razer"], ["海盜船", "corsair"]]) for (const w of g) ALIAS[w] = g;
+  const shopToks = s => s.trim().toLowerCase().split(/\s+/).filter(t => t);
+  const shopHas = (tok, title) => (ALIAS[tok] || [tok]).some(a => title.includes(a));
+  function relevance(item, kw) {
+    const title = item.title.toLowerCase(), toks = shopToks(kw);
+    const hit = toks.filter(t => shopHas(t, title)).length / Math.max(toks.length, 1);
+    const acc = ACCESSORY_WORDS.filter(w => title.includes(w) && !kw.includes(w));
+    return [Math.max(0, Math.min(100, hit * 80 + (acc.length ? 0 : 20) - 10 * acc.length)), acc];
+  }
+  const median = a => { const s = [...a].sort((x, y) => x - y), n = s.length; return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2; };
+  function shopAnalyze(items, kw, hideAcc, sort) {   // must_all＝True、沒有排除字、沒有價格區間（api_shop 的用法）
+    const toks = shopToks(kw), out = [];
+    let dropped = 0;
+    for (const i of items) {
+      const it = Object.assign({}, i);
+      [it.score, it.acc] = relevance(it, kw);
+      const t = it.title.toLowerCase();
+      if (toks.every(x => shopHas(x, t)) && it.price >= 0 && !(hideAcc && it.acc.length)) out.push(it); else dropped++;
+    }
+    if (out.length >= 4) { const med = median(out.map(x => x.price)); for (const it of out) it.odd = it.price < med * 0.35; }
+    const total = x => x.price + (x.ship || 0);
+    const keys = {price: (a, b) => (a.odd ? 1 : 0) - (b.odd ? 1 : 0) || total(a) - total(b), price_desc: (a, b) => total(b) - total(a),
+      score: (a, b) => b.score - a.score || total(a) - total(b), sold: (a, b) => (b.sold || 0) - (a.sold || 0) || total(a) - total(b),
+      rating: (a, b) => {
+        const r = x => (x.rating || 0) * Math.min(1, (x.reviews || 0) / 20);
+        return r(b) - r(a) || total(a) - total(b);
+      }};
+    out.sort(keys[sort] || keys.price);
+    return [out, dropped];
+  }
+  function shopSummary(items) {
+    let good = items.filter(i => !i.odd);
+    if (!good.length) good = items;
+    if (!good.length) return null;
+    const prices = good.map(i => i.price);
+    let best = good[0];
+    for (const i of good) if (i.price + (i.ship || 0) < best.price + (best.ship || 0)) best = i;
+    return {min: best.price, best, avg: prices.reduce((a, b) => a + b, 0) / prices.length, median: median(prices), max: Math.max(...prices),
+      n: items.length, odd: items.filter(i => i.odd).length};
+  }
+  const VARIANT = new Set(["pro", "max", "plus", "mini", "ultra", "lite", "air", "se", "fe", "oled", "slim", "neo", "edge", "fold", "flip"]);
+  const CONDS = ["福利品", "福利機", "二手", "整新", "展示機", "中古", "九成新", "近新"];
+  const NOISE = /^(\p{Nd}{1,2}(入|件|個|組|色|款|天|期|年|月|h|小時)|24h|\p{Nd}{4}|\p{Nd}+%|\p{Nd}+折|\p{Nd}+元|\p{Nd}+送\p{Nd}+)$/u;
+  const UNIT = /^\p{Nd}+(\.\p{Nd}+)?(g|gb|tb|ml|l|kg|w|mah|吋|寸|cm|mm|hz|人份|公升|入|件|組|片|包|罐|瓶|盒)$/u;
+  const CODE = /^(?=.*[a-z])(?=.*\p{Nd})[a-z0-9][a-z0-9\-+.]{3,}$/u;
+  const stripChars = (s, cs) => { let a = 0, b = s.length; while (a < b && cs.includes(s[a])) a++; while (b > a && cs.includes(s[b - 1])) b--; return s.slice(a, b); };
+  function modelKey(title) {   // 商品「身分證」：有型號用型號，沒有就用規格數字；加上 Pro/Max 版本字、福利品/二手狀態
+    const low = title.toLowerCase();
+    const t = low.replace(/【[^】]*】/g, " ").replace(/[^\p{L}\p{N}\p{M}_+\-.]/gu, " ");
+    const words = t.split(/\s+/).filter(x => x).map(x => stripChars(x, ".-+"));
+    const nums = new Set(words.filter(x => /\p{Nd}/u.test(x) && [...x].length >= 2 && !NOISE.test(x)));
+    const codes = new Set([...nums].filter(x => CODE.test(x) && !UNIT.test(x)));
+    let toks = codes.size ? codes : nums;
+    if (!toks.size) return null;
+    toks = new Set([...toks, ...words.filter(x => VARIANT.has(x))]);
+    for (const c of CONDS) if (title.includes(c)) toks.add("(" + c + ")");
+    return [...toks].sort(strCmp).join(" ");
+  }
+  function samePrGroups(items, minPlat = 2, limit = 8) {
+    const groups = new Map();
+    for (const it of items) {
+      if (it.odd || (it.acc && it.acc.length)) continue;
+      const k = modelKey(it.title);
+      if (k) { if (!groups.has(k)) groups.set(k, []); groups.get(k).push(it); }
+    }
+    const out = [];
+    for (const [k, its] of groups) {
+      const per = new Map();
+      for (const it of its) if (!per.has(it.platform) || it.price < per.get(it.platform).price) per.set(it.platform, it);
+      if (per.size < minPlat) continue;
+      const lst = [...per.values()].sort((a, b) => a.price + (a.ship || 0) - (b.price + (b.ship || 0)));
+      let title = lst[0].title;
+      for (const x of lst) if ([...x.title].length < [...title].length) title = x.title;
+      out.push({key: k.toUpperCase(), items: lst, best: lst[0], save: lst[lst.length - 1].price - lst[0].price, title});
+    }
+    out.sort((a, b) => b.items.length - a.items.length || b.save - a.save);
+    return out.slice(0, limit);
+  }
+  function searchLinks(kw) {
+    const q = encodeURIComponent(kw);
+    return {PChome: `https://24h.pchome.com.tw/search/?q=${q}`, momo: `https://www.momoshop.com.tw/search/searchShop.jsp?keyword=${q}`,
+      "蝦皮": `https://shopee.tw/search?keyword=${q}&sortBy=price&order=asc`, "蝦皮商城": `https://shopee.tw/mall/search?keyword=${q}`,
+      "Yahoo購物": `https://tw.buy.yahoo.com/search/product?p=${q}`, "露天": `https://www.ruten.com.tw/find/?q=${q}`};
+  }
+  H.shop = async q => {
+    const kw = String(q.q || "").trim().slice(0, 60);
+    if (!kw) throw new PhoneError("請輸入要比價的商品");
+    let plats = String(q.plats || "").split(",").filter(p => PLATFORMS.includes(p));
+    if (!plats.length) plats = [...PLATFORMS];
+    const sort = ["price", "score", "sold", "rating", "price_desc"].includes(q.sort) ? q.sort : "price";
+    const {items, status} = await cached(`shop:${kw}|${plats.join(",")}`, 600, async () => {
+      const res = await Promise.all(plats.map(p => SHOP_FN[p](kw).then(r => [r, null], e => [[], String(e && e.message || e)])));
+      const st = {};
+      plats.forEach((p, i) => { st[p] = [res[i][0].length, res[i][1]]; });
+      return {items: res.flatMap(r => r[0]), status: st};
+    }, {noStale: true});
+    const [res, dropped] = shopAnalyze(items, kw, q.acc !== "show", sort);
+    let groups = [];
+    try { groups = samePrGroups(res); } catch (e) { groups = []; }
+    const st = {};
+    for (const [p, [n, err]] of Object.entries(status)) st[p] = {n, err: !!err};
+    return {kw, items: res.slice(0, 60), count: res.length, dropped, raw: items.length, status: st, summary: shopSummary(res),
+      groups: groups.slice(0, 6), links: searchLinks(kw), time: twClock().hm};
+  };
+
+  // ── AI 下注顧問（0.25，12/12）：core.ticket_outcomes／ev_per_ticket／profit_probability／plan_stats／advisor_plan／advisor_tickets／
+  //    fmt_prob／advisor_reasons＋api.api_advisor 照搬，全部手機自己算（不用上網、不用 AI 服務）──
+  const TOP_PRIZE = {"今彩539": 8000000, "大樂透": 100000000, "威力彩": 200000000};
+  const GAME_PRICE = Object.assign({"賓果": BINGO_PRICE}, LOTTO_PRICE);
+  const pad2 = n => String(n).padStart(2, "0");
+  const GOAL_LABELS = {ev: "回收最多、虧最少", win: "最有機會賺到錢", freq: "常常中小獎", dream: "搏大獎"};
+  const BINGO_MAX_PERIODS = 12, BINGO_MAX_DRAWS = 400;
+  const fixF = (x, d) => {   // Python 的 f"{x:.{d}f}"（剛好一半取偶數）
+    const v = x * 10 ** d, f = Math.floor(v);
+    if (v - f === 0.5) return ((f % 2 === 0 ? f : f + 1) / 10 ** d).toFixed(d);
+    return x.toFixed(d);
+  };
+  const commaF = (x, d = 0) => { const [i, f] = fixF(x, d).split("."); return i.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (f ? "." + f : ""); };
+  const gcd = (a, b) => { while (b) [a, b] = [b, a % b]; return a; };
+  function ticketOutcomes(game, stars = 0, mult = 1) {   // [[機率, 獎金]]；獎金 null＝浮動、0＝沒中
+    let out;
+    if (game === "賓果") out = bingoOdds(stars).rows.map(r => [r.p, r.prize ? Math.min(r.prize * mult, bingoCap(stars, r.hits)) : 0]);
+    else { const fx = LOTTO_FIXED[game]; out = lottoOdds(game).rows.map(([name, , p]) => [p, name in fx ? fx[name] : null]); }
+    const rest = 1 - out.reduce((a, [p]) => a + p, 0);
+    if (rest > 1e-12) out.push([rest, 0]);
+    return out;
+  }
+  function evPerTicket(game, stars = 0, mult = 1) {
+    if (game === "賓果") return ticketOutcomes(game, stars, mult).reduce((a, [p, pay]) => a + p * (pay || 0), 0);
+    if (game === "今彩539") return ticketOutcomes(game).reduce((a, [p, pay]) => a + p * (pay || 0), 0);
+    return PAYOUT_RATE[game] * LOTTO_PRICE[game];
+  }
+  function profitProb(outs, price, n) {   // 買 n 注後總獎金「大於花費」「大於等於花費」的精確機率（動態規劃；浮動獎金當作遠大於花費）
+    let unit = price;
+    for (const [, pay] of outs) if (pay) unit = gcd(unit, Math.trunc(pay));
+    const costU = Math.floor(n * price / unit), top = costU + 1;
+    const single = outs.filter(([p]) => p > 0).map(([p, pay]) => [p, pay === null ? top : Math.min(Math.floor(Math.trunc(pay) / unit), top)]);
+    let dp = new Float64Array(top + 1);
+    dp[0] = 1;
+    for (let i = 0; i < n; i++) {
+      const nw = new Float64Array(top + 1);
+      for (let s = 0; s <= top; s++) {
+        const ps = dp[s];
+        if (ps < 1e-18) continue;
+        for (const [p, u] of single) nw[Math.min(s + u, top)] += ps * p;
+      }
+      dp = nw;
+    }
+    return [dp[top], dp[top] + dp[costU]];
+  }
+  function planStats(game, stars, n, dp = true, mult = 1) {
+    mult = game === "賓果" ? mult : 1;
+    const price = GAME_PRICE[game] * mult, outs = ticketOutcomes(game, stars, mult);
+    const pAny1 = outs.reduce((a, [p, pay]) => a + (pay === null || pay > 0 ? p : 0), 0);
+    const pGain1 = outs.reduce((a, [p, pay]) => a + (pay === null || pay > price ? p : 0), 0);
+    let topP, topPrize;
+    if (game === "賓果") { const rows = bingoOdds(stars).rows; topP = rows[rows.length - 1].p; topPrize = Math.min(BINGO_PAYOUT[stars][stars] * mult, bingoCap(stars, stars)); }
+    else { topP = lottoOdds(game).rows[0][2]; topPrize = TOP_PRIZE[game]; }
+    const ev = evPerTicket(game, stars, mult);
+    const name = game === "賓果" ? `賓果 ${stars} 星` + (mult > 1 ? ` ×${mult} 倍` : "") : game;
+    const res = {game, stars, n, mult, price, cost: n * price, slips: game === "賓果" ? Math.ceil(n / BINGO_MAX_PERIODS) : 0,
+      p_any1: pAny1, p_any: 1 - (1 - pAny1) ** n, p_gain1: pGain1, p_gain: null, p_even: null, ev_each: ev, ev_total: ev * n, rtp: ev / price,
+      loss: n * (price - ev), p_top1: topP, p_top: 1 - (1 - topP) ** n, top_prize: topPrize, name, mult_rows: []};
+    if (dp) [res.p_gain, res.p_even] = profitProb(outs, price, n);
+    return res;
+  }
+  const r6 = (x, d) => Math.round(x * 10 ** d) / 10 ** d;
+  function maxBy(arr, key) {   // Python max(key=tuple)：一樣大取第一個
+    let best = arr[0], bk = key(best);
+    for (const x of arr.slice(1)) {
+      const k = key(x);
+      for (let i = 0; i < k.length; i++) { if (k[i] > bk[i]) { best = x; bk = k; break; } if (k[i] < bk[i]) break; }
+    }
+    return best;
+  }
+  function advisorCands(budget) {
+    const c = [], nb = Math.min(Math.floor(budget / BINGO_PRICE), BINGO_MAX_DRAWS);
+    if (nb >= 1) for (let s = 1; s <= 10; s++) c.push(["賓果", s, nb]);
+    for (const g of ["今彩539", "大樂透", "威力彩"]) { const n = Math.min(Math.floor(budget / LOTTO_PRICE[g]), 200); if (n >= 1) c.push([g, 0, n]); }
+    return c;
+  }
+  function advisorPlan(budget, goal, game = "AI", mult = "AI") {
+    let cands = advisorCands(budget);
+    if (game !== "AI") cands = cands.filter(c => c[0] === game);
+    else if (goal === "dream") cands = cands.filter(c => c[0] !== "賓果");   // 搏大獎不考慮賓果（最高才 500 萬）
+    if (mult !== "AI" && BINGO_PRICE * mult > budget) {
+      if (game === "賓果") throw new PhoneError(`預算 ${commaF(budget)} 元不夠加到 ${mult} 倍(賓果加到 ${mult} 倍,每期要 ${commaF(BINGO_PRICE * mult)} 元)`);
+      cands = cands.filter(c => c[0] !== "賓果");
+    }
+    if (!cands.length) return null;
+    const options = () => (mult !== "AI" ? [mult] : BINGO_MULTS.filter(m => BINGO_PRICE * m <= budget)).map(m => [m, Math.min(Math.floor(budget / (BINGO_PRICE * m)), BINGO_MAX_DRAWS)]);
+    const pickMult = stars => {
+      const opts = options();
+      if (opts.length === 1 || goal === "freq") return opts[0];
+      if (goal === "dream") return opts[opts.length - 1];
+      const sc = maxBy(opts.map(([m, n]) => [r6(planStats("賓果", stars, n, true, m).p_gain, 5), -m, m, n]), x => x);
+      return [sc[2], sc[3]];
+    };
+    let best;
+    if (goal === "win") {   // 淨賺機率最高：全部精確計算
+      const full = [];
+      for (const [g, s, n] of cands) {
+        if (g === "賓果") for (const [m, nn] of options()) full.push(planStats(g, s, nn, true, m));
+        else full.push(planStats(g, s, n));
+      }
+      best = maxBy(full, st => [r6(st.p_gain, 6), st.rtp]);
+    } else {
+      const stats = cands.map(([g, s, n]) => planStats(g, s, n, false));
+      const key = goal === "ev" ? st => [r6(st.rtp, 9), st.p_any] : goal === "freq" ? st => [r6(st.p_any, 9), st.rtp]
+        : game === "賓果" ? st => [st.top_prize, st.rtp] : st => [st.p_top1 * st.top_prize / st.price, st.rtp];
+      const b0 = maxBy(stats, key);
+      if (b0.game === "賓果") { const [m, n] = pickMult(b0.stars); best = planStats("賓果", b0.stars, n, true, m); }
+      else best = planStats(b0.game, b0.stars, b0.n);
+    }
+    // 比較表：最佳方案、賓果「回收最高／最常中」（不加倍）、三種樂透
+    const keys = [[best.game, best.stars, best.n, best.mult]], has = k => keys.some(x => x.join("|") === k.join("|"));
+    const bingo = cands.filter(c => c[0] === "賓果");
+    if (bingo.length) {
+      const bs = bingo.map(([g, s, n]) => planStats(g, s, n, false));
+      for (const st of [maxBy(bs, x => [x.rtp]), maxBy(bs, x => [x.p_any])]) {
+        const k = [st.game, st.stars, st.n, 1];
+        if (!has(k) && (mult === "AI" || mult === 1)) keys.push(k);
+      }
+    }
+    for (const [g, s, n] of cands) if (g !== "賓果" && !has([g, s, n, 1])) keys.push([g, s, n, 1]);
+    const rows = [best, ...keys.slice(1).map(([g, s, n, m]) => planStats(g, s, n, true, m))];
+    if (best.game === "賓果") {
+      const mine = Object.assign({}, best);
+      delete mine.mult_rows;
+      best.mult_rows = options().map(([m, n]) => (m === best.mult ? mine : planStats("賓果", best.stars, n, true, m)));
+    }
+    return [best, rows];
+  }
+  function advisorTickets(game, stars, n) {
+    if (game === "賓果") return [{nums: sample(R80, stars).sort(asc), second: null}];
+    return genTickets(game, n, "anti").map(t => Object.assign(t, {second: game === "威力彩" ? 1 + Math.floor(Math.random() * 8) : null}));
+  }
+  function fmtProb(p) {
+    if (p <= 0) return "0";
+    if (p >= 0.01) return `${fixF(p * 100, 1)}%(約 1/${fixF(1 / p, 1)})`;
+    if (p >= 1e-4) return `${fixF(p * 100, 3)}%(約 1/${commaF(1 / p)})`;
+    return `1/${commaF(1 / p)}`;
+  }
+  function advisorReasons(best, goal, game, rows) {
+    const out = [], bingo = best.game === "賓果", pct = (x, d) => fixF(x * 100, d);
+    if (goal === "ev") {
+      out.push(`我用「長期回收率」選玩法:${best.name.split(" ×")[0]} 每投注 100 元,長期平均拿回約 ${pct(best.rtp, 0)} 元,是你這個預算買得起的所有玩法中最高的。`);
+      const cmp = rows.filter(r => r.name !== best.name).map(r => `${r.name} ${pct(r.rtp, 0)}%`);
+      if (cmp.length) out.push("其他玩法的回收率:" + cmp.join("、") + "。");
+    } else if (goal === "win") {
+      out.push(`我把賓果 1~10 星 × 各種加倍,加上三種樂透全部精確算過,「整份方案淨賺」機率最高的是 ${best.name}:${pct(best.p_gain, 1)}%。`);
+      out.push(`要注意:淨賺機率高不代表比較划算——它的平均回收率只有 ${pct(best.rtp, 0)}%,而且通常是「集中下注、贏了翻倍、輸了全輸」。`);
+    } else if (goal === "freq") {
+      out.push(`我用「整份方案至少中一次獎的機率」選玩法:${best.name} 買 ${best.n} ${bingo ? "期" : "注"},至少中一次的機率是 ${pct(best.p_any, 1)}%。`);
+      out.push("但「中獎」不等於「賺錢」:" + (bingo ? "賓果 2 星中 1 個只退還本金(25 元 × 倍數)。" : "小獎金額往往只有幾十到幾百元,不一定超過成本。") +
+        `以這份方案來說,真正「拿回超過花費」的機率只有 ${pct(best.p_gain || 0, 1)}%。`);
+    } else {
+      if (game === "賓果") {
+        const r10 = bingoOdds(10).rows;
+        out.push(`賓果最高獎是 10 星全中(機率約 1/${commaF(1 / r10[r10.length - 1].p)}),所以選 10 星並盡量加倍;單期總獎金上限 1 億元,所以加到上限就不必再加。`);
+      } else {
+        const [l539, lbig, lpow] = ["今彩539", "大樂透", "威力彩"].map(g => lottoOdds(g).rows[0][2]);
+        out.push(`我用「每投入 1 元,頭獎的期望值」排序:今彩539 頭獎 800 萬、機率 1/${commaF(1 / l539)},是三種樂透中「每一塊錢最有機會拿到大獎」的。`);
+        out.push(`若你想追億元級大獎:威力彩頭獎保底 2 億(機率 1/${commaF(1 / lpow)})、大樂透保底 1 億(機率 1/${commaF(1 / lbig)}),但機率低得多。`);
+      }
+      out.push(`以這份預算,整份方案中頭獎的機率約 ${fmtProb(best.p_top)}。`);
+    }
+    if (bingo) {
+      const m = best.mult, n = best.n;
+      if (best.mult_rows.length > 1) {
+        const rr = best.mult_rows, top = maxBy(rr, r => [r.p_gain]), low = maxBy(rr, r => [-r.p_gain]);
+        out.push(`關於「加倍」:加倍不會改變平均拿回(各倍數的平均拿回幾乎一樣),只改變結果的集中程度——贏的時候獎金乘以倍數,輸的時候也一次輸掉倍數。我把 ${rr.length} 種倍數都精確算過,` +
+          `淨賺機率最高的是 ×${top.mult}(${pct(top.p_gain, 1)}%),最低的是 ×${low.mult}(${pct(Math.min(...rr.map(r => r.p_gain)), 1)}%)。`);
+      }
+      if (m > 1) out.push(`我建議加 ${m} 倍:每期 ${best.price} 元,共 ${n} 期。`);
+      else out.push("我建議不加倍:" + (n > 1 ? "分散成多期,每一期都能重新決定要不要繼續,隨時可以停手。" : "只買一期。"));
+      if (n > BINGO_MAX_PERIODS) {
+        const full = Math.floor(n / BINGO_MAX_PERIODS), rest = n % BINGO_MAX_PERIODS;
+        const split = [...Array(full).fill(String(BINGO_MAX_PERIODS)), ...(rest ? [String(rest)] : [])].join(" + ");
+        out.push(`投注單規定每張最多連買 ${BINGO_MAX_PERIODS} 期(含當期),所以 ${n} 期要分 ${best.slips} 張:${split} 期。`);
+      }
+    } else out.push("樂透號碼採「避開大眾選號」:不會提高中獎機率,只是避開生日號、連號、等差直線,萬一中浮動獎金,較不容易和別人平分。");
+    if (best.p_gain !== null && (!bingo || best.mult === 1)) {   // 注數與淨賺機率
+      const cap = bingo ? BINGO_MAX_DRAWS : 200;
+      const sizes = [...new Set([Math.max(Math.floor(best.n / 4), 1), best.n, Math.min(best.n * 5, cap)])].sort(asc);
+      if (sizes.length > 1) {
+        const parts = sizes.map(k => { const st = k === best.n ? best : planStats(best.game, best.stars, k, true, best.mult);
+          return `買 ${k} ${bingo ? "期" : "注"}(${commaF(st.cost)} 元)→ ${pct(st.p_gain, 1)}%`; });
+        out.push("同樣玩法,不同注數的「淨賺」機率:" + parts.join("、") + "。注數少時純看運氣、起伏很大;但買得越多,結果越貼近「長期平均」——也就是虧損,淨賺機率最終會趨近 0。");
+      }
+    }
+    return out;
+  }
+  H.advisor = async q => {
+    let bud = Math.trunc(pf(q.bud, 500));
+    if (![100, 200, 300, 500, 1000, 2000, 5000, 10000].includes(bud)) bud = 500;
+    const goal = q.goal in GOAL_LABELS ? q.goal : "ev";
+    const game = ["AI", "賓果", "今彩539", "大樂透", "威力彩"].includes(q.game) ? q.game : "AI";
+    let mult = String(q.mult || "AI");
+    mult = mult !== "AI" && /^\d+$/.test(mult) && BINGO_MULTS.includes(+mult) ? +mult : "AI";
+    let r;
+    try { r = advisorPlan(bud, goal, game, mult); } catch (e) { return {err: e.message}; }
+    if (!r) return {err: "預算不夠買這個玩法(賓果 25、今彩539/大樂透 50、威力彩 100 元)"};
+    const [b, rows] = r, bingo = b.game === "賓果", ts = advisorTickets(b.game, b.stars, b.n);
+    const tiers = bingo ? bingoOdds(b.stars).rows.filter(x => x.prize).map(x => ({name: `中 ${x.hits} 個`, p: x.p,
+      prize: commaF(Math.min(x.prize * b.mult, bingoCap(b.stars, x.hits))), any: 1 - (1 - x.p) ** b.n}))
+      : lottoOdds(b.game).rows.map(([n, c, p]) => ({name: `${n} ${c}`, p, prize: n in LOTTO_FIXED[b.game] ? commaF(LOTTO_FIXED[b.game][n]) : "浮動", any: 1 - (1 - p) ** b.n}));
+    const lines = [`【AI 下注方案】${b.name} ${b.n}${bingo ? "期" : "注"} = ${b.cost} 元`];
+    if (bingo) lines.push("號碼:" + ts[0].nums.map(pad2).join(" "));
+    else ts.forEach((t, i) => lines.push(`第${i + 1}注: ` + t.nums.map(pad2).join(" ") + (t.second ? ` + ${pad2(t.second)}` : "")));
+    return {bud, goal, goal_label: GOAL_LABELS[goal], b, rows, tickets: ts.slice(0, 20).map(t => ({nums: t.nums, second: t.second})), more: Math.max(0, ts.length - 20),
+      lines: lines.join("\n"), tiers, reasons: advisorReasons(b, goal, game, rows), max_periods: BINGO_MAX_PERIODS};
+  };
+
+  // ── 連線診斷（0.25）：電腦版測「電腦連不連得到各資料來源」，手機版測這支手機自己（同時測、最多等 40 秒；一律重問、不用快取）──
+  H.diag = async () => {
+    forceUntil = Date.now() + 3000;
+    const cnt = (a, u) => `${(a || []).length} ${u}`;
+    const al = H.alerts({});   // 防災四項一次查
+    const fromAl = (k, u) => async () => { const d = await al; if (!d[k]) throw new PhoneError("抓不到"); return cnt(k === "cl" ? d.cl.rows : d[k], u); };
+    const tests = {
+      "天氣(氣象署)": async () => { const d = await H.weather({q: "Taipei"}); return `${d.desc} ${d.temp}°` + (d.src === "中央氣象署" || !d.src ? "" : `（備用 ${d.src}）`); },
+      "空氣品質(環境部)": async () => cnt((await H.aqi()).sites, "站"),
+      "油價(中油)": async () => { const d = await H.oil(); return `92 無鉛 ${(d.prices || [])[0]}`; },
+      "電影(開眼)": async () => cnt(await mvCinemas("a02"), "間戲院"),
+      "發票(財政部)": async () => (await H.invoice())[0].title,
+      "賓果(pilio)": async () => cnt(await bingoDraws(), "期"),
+      "樂透(pilio)": async () => `大樂透 ${cnt(await lottoRows("大樂透"), "期")}`,
+      "警特報(氣象署)": fromAl("wn", "則"), "地震(氣象署)": fromAl("eq", "筆"), "颱風(氣象署)": fromAl("ty", "個"), "停班停課(人事總處)": fromAl("cl", "則"),
+      "行事曆": async () => cnt((await H.holidays()).days, "天"),
+      "銀行牌告": async () => (await H.bank()).bank,
+      "自選股報價(證交所)": async () => `${Object.keys((await H.quotes({codes: "0050,2330"})).quotes).length} 檔`,
+      "除權息預告": async () => cnt((await H.dividends()).rows, "筆"),
+      "停車(TDX 台南)": async () => cnt(await tdxParks("Tainan"), "個停車場"),
+      "App 外殼": async () => { const v = B() && B().ver ? B().ver() : ""; if (!v) throw new PhoneError("沒有（瀏覽器打開的，很多網站查不到）"); return v; },
+    };
+    const res = await Promise.all(Object.entries(tests).map(([name, fn]) => Promise.race([
+      fn().then(m => ({name, ok: true, msg: String(m).slice(0, 80)}), e => ({name, ok: false, msg: String(e && e.message || e).slice(0, 120)})),
+      new Promise(r => setTimeout(() => r({name, ok: false, msg: "逾時(超過 40 秒)"}), 40000))])));
+    return {rows: res, time: twNow().hms, version: `手機版 ${PV}`};
   };
 
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
