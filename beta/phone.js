@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.25";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.26";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -2612,6 +2612,128 @@
     return {rows: res, time: twNow().hms, version: `手機版 ${PV}`};
   };
 
+  // ── ☀️ 早上今日摘要（第 4 步，0.26，12/12）：電腦版 summary.py 的 build／todos／weather_line 照搬，但不用電腦——
+  //    設定存手機 localStorage「lifephone.sum」（app.js 的 syncSummary 照舊呼叫 summary_sync），外殼 1.2 的 SummaryService
+  //    到時間（不精確鬧鐘）開一個看不見的 WebView 載入 summary.html → PHONE.runSummary() 組內容 → LifeBridge.summaryDone 跳通知 ──
+  const SUMK = "lifephone.sum", SUM_TIMES = ["06:30", "07:00", "07:30", "08:00"], SUM_MINE = ["garbage_fav", "garbage_city", "out_county", "out_district", "out_kw", "dues", "subs"];
+  const sumState = () => { try { return B() && B().sumState ? JSON.parse(B().sumState()) : null; } catch (e) { return null; } };
+  function sumOut() {
+    const d = store.get(SUMK, {}) || {}, cfg = d.cfg || {};
+    return {on: cfg.on !== false, time: cfg.time || "07:00", times: SUM_TIMES, synced: cfg.synced || null, sent: d.sent || null, last: d.last || null,
+      subs: 1, dry: false, ck: cfg.ck || null, shell: sumState()};
+  }
+  H.summary_get = async () => sumOut();
+  H.summary_sync = async (q, b) => {
+    b = b || {};
+    const d = store.get(SUMK, {}) || {}, cfg = d.cfg || {};
+    if ("on" in b) cfg.on = !!b.on;
+    if (SUM_TIMES.includes(b.time)) cfg.time = b.time;
+    if (b.wx && typeof b.wx === "object") cfg.wx = {zh: String(b.wx.zh || "").slice(0, 20), en: String(b.wx.en || "").slice(0, 40)};
+    for (const k of ["place", "county"]) if (b[k]) cfg[k] = String(b[k]).slice(0, 30);
+    if (b.mine && typeof b.mine === "object") { cfg.mine = {}; for (const k of SUM_MINE) if (k in b.mine) cfg.mine[k] = b.mine[k]; }
+    if (b.ck) cfg.ck = String(b.ck).slice(0, 40);
+    const {ymd, hms} = twNow();
+    cfg.synced = `${ymd.replace(/\//g, "-")} ${hms.slice(0, 5)}`;
+    d.cfg = cfg;
+    store.set(SUMK, d);
+    // 告訴外殼幾點叫醒（summary.html 跟現在這頁同一個資料夾：正式版 app/、測試版 beta/）
+    if (B() && B().setSummary) B().setSummary(JSON.stringify({on: cfg.on !== false, time: cfg.time || "07:00", page: new URL("summary.html", location.href).href}));
+    return sumOut();
+  };
+  function sumWeatherLine(cfg) {
+    const wx = cfg.wx || {}, place = cfg.place || wx.zh || "台南";
+    return H.weather({q: wx.en || "Tainan"}).then(w => {
+      const d0 = (w.days || [{}])[0] || {};
+      const rain = ![null, undefined, "", "-"].includes(d0.rain) ? toInt(d0.rain) : toInt(w.rain);
+      return `${place} ${w.icon || ""}${w.desc || ""}，${"lo" in d0 ? d0.lo : "—"}～${"hi" in d0 ? d0.hi : "—"}°，降雨機率 ${rain}%` + ((rain || 0) >= 50 ? "，記得帶傘" : "");
+    }, () => `${place} 天氣暫時抓不到`);
+  }
+  async function sumTodos(cfg, now) {   // 今天要注意：[急迫程度, 文字]，小的在前；哪一項抓不到就略過
+    const short = twS(cfg.county || "臺南市").replace(/[市縣]$/, ""), hit = t => !!short && twS(t).includes(short), out = [];
+    const quiet = p => p.catch(() => ({}));
+    const [al, mine] = await Promise.all([quiet(H.alerts({})), quiet(H.mine({}, cfg.mine || {}))]);
+    for (const row of ((al.cl || {}).rows || [])) if (row.length >= 2 && hit(row[0])) out.push([0, `${twS(row[0])}：${row[1]}`]);
+    for (const w of al.wn || []) {
+      const title = w.title || "", h = hit(title + (w.content || "")), ty = title.includes("颱風警報");
+      if (h || ty) out.push([/颱風|豪雨|大雨/.test(title) ? 1 : 3, title + (h ? "（你那區在範圍內）" : "")]);
+    }
+    for (const e of (al.eq || []).slice(0, 3)) {
+      const m = /^(\d+)\/(\d+) (\d+):(\d+)/.exec(e.time || "");
+      if (m && (e.intensity || 0) >= 3) {
+        const diff = now.getTime() - Date.UTC(now.getUTCFullYear(), m[1] - 1, +m[2], +m[3], +m[4]);
+        if (diff >= 0 && diff <= 12 * 3600000) out.push([2, `地震 規模 ${e.mag}・最大 ${e.intensity} 級（${e.where || ""}）`]);
+      }
+    }
+    const mo = now.getUTCMonth() + 1, dd = now.getUTCDate(), todayMd = [`${mo}/${dd}`, `${String(mo).padStart(2, "0")}/${String(dd).padStart(2, "0")}`];
+    for (const x of mine.outage || []) {
+      const txt = x.text || "", when = (/^(今天|明天|\d+\/\d+)/.exec(txt) || [""])[0], isToday = when === "今天" || todayMd.includes(when);
+      if (isToday || when === "明天") out.push([isToday ? 1.5 : 4, (isToday && when !== "今天" ? "今天" : "") + txt.split("停水:").join("停水：")]);
+    }
+    for (const x of mine.dues || []) {
+      if (!x.color) continue;
+      const left = x.left || 0, when = left < 0 ? `過期 ${-left} 天` : left === 0 ? "今天到期" : `${x.md} 到期，剩 ${left} 天`;
+      out.push([left <= 0 ? 1 : x.color === "red" ? 3 : 5, `繳費：${String(x.name || "").replace(/^🔁 /, "")}（${when}）`]);
+    }
+    const g = mine.garbage, gf = (cfg.mine || {}).garbage_fav;
+    if (g && gf && typeof gf === "object" && !Array.isArray(gf)) {
+      const m = /^今天 (\d+:\d+)/.exec(g.when || ""), name = [...String(gf.name || "")].slice(0, 16).join("");
+      if (g.today === "stop") out.push([2.5, `垃圾車今天停收（${name}）`]);
+      else if (m) out.push([2.5, `垃圾車今天 ${m[1]} 到 ${name}` + (g.recycle ? "，有收資源回收" : "")]);
+    }
+    if (mo % 2 === 1 && dd === 25) {   // 統一發票每逢單數月 25 日開獎
+      const em = mo > 1 ? mo - 1 : 12, ey = mo > 1 ? now.getUTCFullYear() : now.getUTCFullYear() - 1;
+      out.push([2, `今天發票開獎（${ey - 1911} 年 ${em - 1}-${em} 月）`]);
+    }
+    return out.sort((a, b) => a[0] - b[0]);
+  }
+  async function sumBuild(cfg) {
+    const now = twNow().t, title = `☀️ 今日摘要 ${now.getUTCMonth() + 1}/${now.getUTCDate()}（${"日一二三四五六"[now.getUTCDay()]}）`;
+    const [wl, items] = await Promise.all([sumWeatherLine(cfg), sumTodos(cfg, now)]);
+    const lines = [wl];
+    if (items.length) {
+      lines.push("今天要注意：");
+      items.slice(0, 3).forEach(([, t], i) => lines.push(`${i + 1}. ${t}`));
+      if (items.length > 3) lines.push(`還有 ${items.length - 3} 項，打開生活助手看`);
+    } else lines.push("今天沒有要特別注意的事");
+    return {title, body: lines.join("\n")};
+  }
+  H.summary_preview = async () => {
+    const cfg = (store.get(SUMK, {}) || {}).cfg || {};
+    if (!cfg.synced) throw new PhoneError("手機上還沒有你的設定，回今天頁等一下再試");
+    return sumBuild(cfg);
+  };
+  // summary.html 叫的：組內容、記下來、交給外殼跳通知（關掉或沒設定就回空的，外殼不跳）
+  async function runSummary() {
+    const done = (t, b) => { if (B() && B().summaryDone) B().summaryDone(t, b); };
+    try {
+      const d = store.get(SUMK, {}) || {}, cfg = d.cfg || {};
+      if (cfg.on === false || !cfg.synced) return done("", "");
+      forceUntil = Date.now() + 60000;   // 早上一定重問，不用昨天的快取
+      const {title, body} = await sumBuild(cfg), {ymd, hms} = twNow();
+      d.sent = ymd.replace(/\//g, "-");
+      d.last = {time: `${d.sent} ${hms.slice(0, 5)}`, title, body};
+      store.set(SUMK, d);
+      done(title, body);
+    } catch (e) {
+      done("☀️ 今日摘要", "資料暫時抓不到，打開生活助手看今天要注意的事");
+    }
+  }
+  // 設定頁「早上推播」下面那行說明（外殼太舊、通知沒開、電池限制都白話提醒）
+  function sumCapHtml(sc, info) {
+    if (!sc.on) return `<div class="cap" style="text-align:left">關掉了，早上不會跳通知。</div>`;
+    const st = sumState(), warn = [];
+    if (!st) warn.push(B() ? "要把生活助手 App 更新到 1.2 才會跳通知（我的助手「📱 主畫面小工具」有下載鈕）。" : "要在生活助手 App 裡打開才會跳通知。");
+    else {
+      if (!st.notify) warn.push("通知還沒開：再按一次上面的開關，或到手機設定 → 應用程式 → 生活助手手機版 → 通知 打開。");
+      if (!st.battery) warn.push("電池要設「不受限制」才準時：手機設定 → 應用程式 → 生活助手手機版 → 電池 → 不受限制。");
+    }
+    const last = info && info.last ? `<br>上次：${esc2(info.last.time)} ${esc2(info.last.title)}` : "";
+    return `<div class="cap" style="text-align:left">到時間 App 會自己查天氣、防災、停水停電、繳費、垃圾車，組好跳通知（不用電腦，資料只在這支手機）。手機關機或沒網路那天就不會有。${last}` +
+      (warn.length ? `<br><b>${warn.join("<br>")}</b>` : "") + `</div>`;
+  }
+  const esc2 = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+  const askNotify = () => { if (B() && B().askNotify) B().askNotify(); };
+
   // 還沒搬的：電腦版才有的功能（比價拍照、大頭照要用電腦上的程式）跟一般的分開說
   const PC_ONLY = {shop_photo: 1, photo: 1, inv_scan: 1};
   async function api(name, params = null, body = undefined) {
@@ -2658,6 +2780,6 @@
     UI.toast(B() ? "手機上還沒裝「公車手機版」" : "要在生活助手 App 裡才能打開公車 App");
   }
 
-  window.PHONE = {PV, IS_BETA, keys, setKeys, http, getJson, tdx, cached, img, clearCache, api, unlock, importOld, openBus, PhoneError,
+  window.PHONE = {PV, IS_BETA, keys, setKeys, http, getJson, tdx, cached, img, runSummary, sumCapHtml, askNotify, clearCache, api, unlock, importOld, openBus, PhoneError,
     shellVer: () => (B() && B().ver ? B().ver() : "")};
 })();
