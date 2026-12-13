@@ -909,14 +909,34 @@
   const PARK_COUNTIES = ["臺北市", "新北市", "桃園市", "臺中市", "臺南市", "高雄市", "基隆市", "新竹市", "新竹縣", "苗栗縣", "彰化縣",
     "南投縣", "雲林縣", "嘉義市", "嘉義縣", "屏東縣", "宜蘭縣", "花蓮縣", "臺東縣", "金門縣", "澎湖縣", "連江縣"];
   function openParking(from) {
-    let loc = defaultLoc(), q = "", kind = "car", area = "", d, err;
+    let loc = defaultLoc(), q = "", kind = "car", area = "", d, err, geoFrom = "";
     // 縣市：自己選過的 → 定位或家所在的縣市
     let county = S.p.park_county || (loc ? nearestCounty(loc.lat, loc.lon) : myCounty());
     const s = UI.push(pageHtml("停車", from));
     const body = $("[data-body]", s);
+    const ask = () => api("parking", {county, lat: loc ? loc.lat : "", lon: loc ? loc.lon : "", q, kind: kind === "motor" ? "motor" : "", area}, undefined, 60000);
+    // 12/13：搜尋框打地點（例如「台糖長榮酒店」「台南車站」）→ 名稱找不到停車場，就查那個地點的座標，改列它附近、由近到遠
+    async function geoQ(t) {
+      const tries = [...new Set([tw(county) + t, t, t.replace(/第?[一二三四五六七八九十\d]*(停車場|停車)$/, "")])].filter(x => x.length >= 2);
+      for (let i = 0; i < tries.length; i++) {
+        if (i) await new Promise(ok => setTimeout(ok, 1100));   // OpenStreetMap 查地名每秒最多 1 次
+        try { const g = await api("geo", {q: tries[i]}); if (g.places && g.places.length) return g.places[0]; } catch (e) { /* 換下一種寫法 */ }
+      }
+      return null;
+    }
     async function load() {
       d = undefined; draw();
-      try { d = await api("parking", {county, lat: loc ? loc.lat : "", lon: loc ? loc.lon : "", q, kind: kind === "motor" ? "motor" : "", area}, undefined, 60000); err = null; }
+      try {
+        d = await ask(); err = null;
+        if (q && !d.rows.length && !area) {
+          const p = await geoQ(q);
+          if (p) {
+            geoFrom = q; loc = {q, name: q, lat: p.lat, lon: p.lon}; q = "";
+            if (!S.p.park_county) county = nearestCounty(p.lat, p.lon);
+            d = await ask();
+          }
+        }
+      }
       catch (e) { d = null; err = e; }
       draw();
     }
@@ -930,13 +950,14 @@
           ${S.p.park_county ? `<button class="chip press" data-ctyauto>跟著位置</button>` : ""}</div>
         <div class="seg sm" style="margin:10px 0"><button aria-pressed="${kind === "car"}" data-k="car">汽車</button><button aria-pressed="${kind === "motor"}" data-k="motor">機車</button></div>
         ${whereHtml(loc)}
-        <form class="field" data-f style="margin-top:10px">${icon("search")}<input type="search" enterkeyhint="search" placeholder="搜尋停車場名稱或路名，例如：市府" aria-label="搜尋停車場" value="${esc(q)}">${q ? `<button class="textbtn" type="button" data-clr>清除</button>` : ""}</form>
+        <form class="field" data-f style="margin-top:10px">${icon("search")}<input type="search" enterkeyhint="search" placeholder="打停車場名稱或地點，例如：台南車站" aria-label="搜尋停車場" value="${esc(q)}">${q ? `<button class="textbtn" type="button" data-clr>清除</button>` : ""}</form>
         <div class="chips" style="margin-top:8px"><button class="chip press" aria-pressed="${!!area}" data-area>${esc(area || "全部行政區")}</button>${recent.map((x, i) => `<button class="chip press" data-rq="${i}">🕘 ${esc(x)}</button>`).join("")}</div>`;
       if (d === undefined) h += `<div style="margin-top:12px">${skel(3)}</div>`;
       else if (!d) h += UI.errHtml(err, load);
       else {
         h += `<div class="label"><span>${d.near || d.far ? "離你最近" : d.live ? "空位最多" : "停車場"}・共 ${d.count} 個</span><span>${esc(d.upd ? d.upd + " 更新" : "")}</span></div>`;
         if (!d.live && d.count) h += `<div class="note" style="margin:0 0 8px">這個縣市沒有即時車位資料，只顯示總格數。</div>`;
+        if (geoFrom && loc && loc.q === geoFrom && !q) h += `<div class="cap" style="margin:0 0 8px">沒有叫「${esc(geoFrom)}」的停車場，改列它附近的，由近到遠。</div>`;
         if (loc && d.far && d.rows.length) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}登記的停車場，最近的在 ${dist(d.rows[0].dist)}。</div>`;
         else if (loc && !d.near && !d.far && !q && !area && d.count) h += `<div class="cap" style="margin:0 0 8px">${esc(tw(county))}的停車場沒有座標，改依空位多少排。</div>`;
         // 12/13：飯店、百貨的私人停車場（例如台糖長榮酒店）不在交通部資料裡 → 搜不到時給 Google 地圖搜尋
