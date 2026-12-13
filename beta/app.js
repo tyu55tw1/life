@@ -939,7 +939,9 @@
         if (!d.live && d.count) h += `<div class="note" style="margin:0 0 8px">這個縣市沒有即時車位資料，只顯示總格數。</div>`;
         if (loc && d.far && d.rows.length) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}登記的停車場，最近的在 ${dist(d.rows[0].dist)}。</div>`;
         else if (loc && !d.near && !d.far && !q && !area && d.count) h += `<div class="cap" style="margin:0 0 8px">${esc(tw(county))}的停車場沒有座標，改依空位多少排。</div>`;
-        h += !d.rows.length ? (q || area ? `<div class="note">沒有符合的停車場，換個關鍵字或行政區。</div>`
+        // 12/13：飯店、百貨的私人停車場（例如台糖長榮酒店）不在交通部資料裡 → 搜不到時給 Google 地圖搜尋
+        h += !d.rows.length ? (q ? `<div class="note">交通部的停車場資料裡沒有「${esc(q)}」。飯店、百貨、醫院自己的停車場常常沒登記，可以<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(tw(county) + " " + q)}" target="_blank" rel="noopener">用 Google 地圖找「${esc(q)}」</a>。</div>`
+          : area ? `<div class="note">沒有符合的停車場，換個關鍵字或行政區。</div>`
           : `<div class="note">交通部 TDX 目前沒有${esc(tw(county))}的停車場資料（例如新北市就沒有提供），可以換別的縣市，或用 Google 地圖搜「停車場」。</div>`) : `<div class="cardlist">${d.rows.map(p => {
           const pct = p.avail === null ? 0 : Math.min(100, p.avail / p.total * 100);
           const col = p.avail === null ? "#888" : pct >= 20 || p.avail >= 30 ? "#1f9d55" : p.avail > 0 ? "#d6a400" : "#d63a3a";
