@@ -443,7 +443,7 @@
           : aqd && aqd.om ? {avg: aqd.om.aqi} : null;
         h += wxCardHtml(w, aqAvg, c) + `<div class="kv" style="margin-top:10px"><div><span>體感</span><b>${esc(w.feel)}°</b></div><div><span>濕度</span><b>${esc(w.humid)}%</b></div>
           <div><span>風速</span><b>${esc(w.wind)}</b><span>km/h</span></div><div><span>紫外線</span><b>${esc(w.uv)}</b><span>${uvText(w.uv)}</span></div>
-          <div><span>能見度</span><b>${esc(w.vis)}</b><span>公里</span></div><div><span>降雨機率</span><b>${esc(w.rain)}%</b></div></div>`;
+          ${w.vis === "-" && w.sunset ? `<div><span>日出・日落</span><b>${esc(w.sunset)}</b><span>日出 ${esc(w.sunrise)}</span></div>` : `<div><span>能見度</span><b>${esc(w.vis)}</b><span>公里</span></div>`}<div><span>降雨機率</span><b>${esc(w.rain)}%</b></div></div>`;
         if ((w.hours || []).length) h += `<div class="label"><span>接下來 24 小時</span><span>每 3 小時</span></div><div class="hours">${w.hours.map(x =>
           `<div class="hr${x.day ? " nd" : ""}">${esc(x.t)}<span class="e">${esc(x.icon)}</span><b>${esc(x.temp)}°</b><span class="rn">☔ ${esc(x.rain)}%</span></div>`).join("")}</div>`;
         h += `<div class="label"><span>未來三天</span></div><div class="cardlist">${(w.days || []).map(d => `<div class="dayrow"><b>${esc(d.label)}</b><span class="e">${esc(d.icon)}</span>
@@ -909,14 +909,34 @@
   const PARK_COUNTIES = ["臺北市", "新北市", "桃園市", "臺中市", "臺南市", "高雄市", "基隆市", "新竹市", "新竹縣", "苗栗縣", "彰化縣",
     "南投縣", "雲林縣", "嘉義市", "嘉義縣", "屏東縣", "宜蘭縣", "花蓮縣", "臺東縣", "金門縣", "澎湖縣", "連江縣"];
   function openParking(from) {
-    let loc = defaultLoc(), q = "", kind = "car", area = "", d, err;
+    let loc = defaultLoc(), q = "", kind = "car", area = "", d, err, geoFrom = "";
     // 縣市：自己選過的 → 定位或家所在的縣市
     let county = S.p.park_county || (loc ? nearestCounty(loc.lat, loc.lon) : myCounty());
     const s = UI.push(pageHtml("停車", from));
     const body = $("[data-body]", s);
+    const ask = () => api("parking", {county, lat: loc ? loc.lat : "", lon: loc ? loc.lon : "", q, kind: kind === "motor" ? "motor" : "", area}, undefined, 60000);
+    // 12/13：搜尋框打地點（例如「台糖長榮酒店」「台南車站」）→ 名稱找不到停車場，就查那個地點的座標，改列它附近、由近到遠
+    async function geoQ(t) {
+      const tries = [...new Set([tw(county) + t, t, t.replace(/第?[一二三四五六七八九十\d]*(停車場|停車)$/, "")])].filter(x => x.length >= 2);
+      for (let i = 0; i < tries.length; i++) {
+        if (i) await new Promise(ok => setTimeout(ok, 1100));   // OpenStreetMap 查地名每秒最多 1 次
+        try { const g = await api("geo", {q: tries[i]}); if (g.places && g.places.length) return g.places[0]; } catch (e) { /* 換下一種寫法 */ }
+      }
+      return null;
+    }
     async function load() {
       d = undefined; draw();
-      try { d = await api("parking", {county, lat: loc ? loc.lat : "", lon: loc ? loc.lon : "", q, kind: kind === "motor" ? "motor" : "", area}, undefined, 60000); err = null; }
+      try {
+        d = await ask(); err = null;
+        if (q && !d.rows.length && !area) {
+          const p = await geoQ(q);
+          if (p) {
+            geoFrom = q; loc = {q, name: q, lat: p.lat, lon: p.lon}; q = "";
+            if (!S.p.park_county) county = nearestCounty(p.lat, p.lon);
+            d = await ask();
+          }
+        }
+      }
       catch (e) { d = null; err = e; }
       draw();
     }
@@ -930,19 +950,23 @@
           ${S.p.park_county ? `<button class="chip press" data-ctyauto>跟著位置</button>` : ""}</div>
         <div class="seg sm" style="margin:10px 0"><button aria-pressed="${kind === "car"}" data-k="car">汽車</button><button aria-pressed="${kind === "motor"}" data-k="motor">機車</button></div>
         ${whereHtml(loc)}
-        <form class="field" data-f style="margin-top:10px">${icon("search")}<input type="search" enterkeyhint="search" placeholder="搜尋停車場名稱或路名，例如：市府" aria-label="搜尋停車場" value="${esc(q)}">${q ? `<button class="textbtn" type="button" data-clr>清除</button>` : ""}</form>
+        <form class="field" data-f style="margin-top:10px">${icon("search")}<input type="search" enterkeyhint="search" placeholder="打停車場名稱或地點，例如：台南車站" aria-label="搜尋停車場" value="${esc(q)}">${q ? `<button class="textbtn" type="button" data-clr>清除</button>` : ""}</form>
         <div class="chips" style="margin-top:8px"><button class="chip press" aria-pressed="${!!area}" data-area>${esc(area || "全部行政區")}</button>${recent.map((x, i) => `<button class="chip press" data-rq="${i}">🕘 ${esc(x)}</button>`).join("")}</div>`;
       if (d === undefined) h += `<div style="margin-top:12px">${skel(3)}</div>`;
       else if (!d) h += UI.errHtml(err, load);
       else {
-        h += `<div class="label"><span>${d.near ? "離你最近" : d.live ? "空位最多" : "停車場"}・共 ${d.count} 個</span><span>${esc(d.upd ? d.upd + " 更新" : "")}</span></div>`;
+        h += `<div class="label"><span>${d.near || d.far ? "離你最近" : d.live ? "空位最多" : "停車場"}・共 ${d.count} 個</span><span>${esc(d.upd ? d.upd + " 更新" : "")}</span></div>`;
         if (!d.live && d.count) h += `<div class="note" style="margin:0 0 8px">這個縣市沒有即時車位資料，只顯示總格數。</div>`;
-        if (loc && !d.near && !q && !area && d.count) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}的停車場${d.live ? "，改依空位多少排" : ""}。</div>`;
-        h += !d.rows.length ? (q || area ? `<div class="note">沒有符合的停車場，換個關鍵字或行政區。</div>`
+        if (geoFrom && loc && loc.q === geoFrom && !q) h += `<div class="cap" style="margin:0 0 8px">沒有叫「${esc(geoFrom)}」的停車場，改列它附近的，由近到遠。</div>`;
+        if (loc && d.far && d.rows.length) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}登記的停車場，最近的在 ${dist(d.rows[0].dist)}。</div>`;
+        else if (loc && !d.near && !d.far && !q && !area && d.count) h += `<div class="cap" style="margin:0 0 8px">${esc(tw(county))}的停車場沒有座標，改依空位多少排。</div>`;
+        // 12/13：飯店、百貨的私人停車場（例如台糖長榮酒店）不在交通部資料裡 → 搜不到時給 Google 地圖搜尋
+        h += !d.rows.length ? (q ? `<div class="note">交通部的停車場資料裡沒有「${esc(q)}」。飯店、百貨、醫院自己的停車場常常沒登記，可以<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(tw(county) + " " + q)}" target="_blank" rel="noopener">用 Google 地圖找「${esc(q)}」</a>。</div>`
+          : area ? `<div class="note">沒有符合的停車場，換個關鍵字或行政區。</div>`
           : `<div class="note">交通部 TDX 目前沒有${esc(tw(county))}的停車場資料（例如新北市就沒有提供），可以換別的縣市，或用 Google 地圖搜「停車場」。</div>`) : `<div class="cardlist">${d.rows.map(p => {
           const pct = p.avail === null ? 0 : Math.min(100, p.avail / p.total * 100);
           const col = p.avail === null ? "#888" : pct >= 20 || p.avail >= 30 ? "#1f9d55" : p.avail > 0 ? "#d6a400" : "#d63a3a";
-          return `<div class="rowi" style="grid-template-columns:1fr auto${p.lat ? " auto" : ""}"><span class="w"><b>${esc(p.name)}</b><span>${[esc(p.area), p.dist !== null && d.near ? dist(p.dist) : "", p.ev ? "⚡ 充電樁" : "", esc(p.address)].filter(Boolean).join("・")}</span>
+          return `<div class="rowi" style="grid-template-columns:1fr auto${p.lat ? " auto" : ""}"><span class="w"><b>${esc(p.name)}</b><span>${[esc(p.area), p.dist !== null && (d.near || d.far) ? dist(p.dist) : "", p.ev ? "⚡ 充電樁" : "", esc(p.address)].filter(Boolean).join("・")}</span>
             <span class="bar"><i style="width:${pct}%;background:${col}"></i></span>
             <details><summary class="small" style="color:var(--accent)">收費、營業時間</summary><span>${esc(p.pay || "—")}<br>🕒 ${esc(p.hours || "—")}${p.tel ? "・☎ " + esc(p.tel) : ""}</span></details></span>
             <span class="m" style="color:${col}">${p.avail === null ? (p.total ? `<small>共 </small>${p.total}<small> 格</small>` : "<small>無即時</small>") : `${p.avail}<small>/ ${p.total}</small>`}</span>

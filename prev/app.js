@@ -1131,7 +1131,7 @@
     // 手機版：設定頁有金鑰和記帳，要指紋／螢幕鎖驗過才進（同公車手機版；按鈕的 onclick 會傳事件進來，所以比 === true）
     if (PH && unlocked !== true) return PH.unlock("打開生活助手設定", ok => { if (ok) openSettings(true); });
     const s = UI.push(pageHtml("設定", "今天"), {onPop: () => { renderToday(); loadToday(false); }});
-    if (!SUM_INFO && !PH) api("summary_get").then(d => { SUM_INFO = d; if (s.isConnected) draw(); }, () => {});
+    if (!SUM_INFO) api("summary_get").then(d => { SUM_INFO = d; if (s.isConnected) draw(); }, () => {});
     const body = $("[data-body]", s);
     function draw() {
       const th = store.get("ui.theme", "auto"), c = wxCity(), h = home(), sc = sumCfg();
@@ -1146,15 +1146,14 @@
         <button class="setrow press" data-k="quick"><span class="w"><b>常用功能</b><span>今天頁下面的格子、排順序</span></span>${v(quickList().length + " 個")}</button>
         </div>
         ${PH ? phoneKeysHtml(v) : ""}
-        ${PH ? `<div class="label"><span>早上推播</span></div><div class="cap" style="text-align:left">每天早上今日摘要：手機版之後會做（改成手機自己跳通知，不用電腦）。</div>` : `
         <div class="label"><span>早上推播</span></div><div class="cardlist">
-        <div class="setrow"><span class="w"><b>每天早上今日摘要</b><span>天氣、降雨和今天要注意的前 3 件事，從「我的助手」跳通知</span></span>
+        <div class="setrow"><span class="w"><b>每天早上今日摘要</b><span>天氣、降雨和今天要注意的前 3 件事，${PH ? "生活助手 App 自己跳通知" : "從「我的助手」跳通知"}</span></span>
           <button class="switch" role="switch" aria-checked="${sc.on}" data-sum aria-label="每天早上今日摘要"></button></div>
         ${sc.on ? `<div class="setrow sumtime"><span class="w"><b>幾點推</b></span>
           <div class="tiles four">${((SUM_INFO && SUM_INFO.times) || ["06:30", "07:00", "07:30", "08:00"]).map(t => `<button class="tile press" aria-pressed="${t === sc.time}" data-st="${t}">${t}</button>`).join("")}</div></div>
         <button class="setrow press" data-k="sumprev"><span class="w"><b>看看會收到什麼</b><span>用現在的資料組一次（不會發）</span></span>${v("")}</button>` : ""}
         </div>
-        <div class="cap" style="text-align:left">${sc.on ? `為了早上推播，會把家、天氣城市、垃圾車清運點、停水停電地區、繳費和訂閱清單存一份在你的電腦（只存在這台電腦）。電腦要開著才會推。` :
+        ${PH ? PH.sumCapHtml(sc, SUM_INFO) : `<div class="cap" style="text-align:left">${sc.on ? `為了早上推播，會把家、天氣城市、垃圾車清運點、停水停電地區、繳費和訂閱清單存一份在你的電腦（只存在這台電腦）。電腦要開著才會推。` :
           "關掉後不再把這些資料傳到電腦。"}${SUM_INFO && SUM_INFO.subs === 0 && sc.on ? `<br><b>電腦上還沒有手機訂閱通知：請從主畫面打開「我的助手」，按「🔔 開啟通知」。</b>` : ""}</div>`}
         <div class="label"><span>外觀</span></div>
         <div class="seg" data-theme-seg>${[["auto", "跟手機"], ["light", "淺色"], ["dark", "深色"]].map(([v, t]) => `<button aria-pressed="${th === v}" data-v="${v}">${t}</button>`).join("")}</div>
@@ -1174,6 +1173,7 @@
       $("[data-k=diag]", body).onclick = () => PAGES.diag && PAGES.diag("設定");
       if ($("[data-sum]", body)) $("[data-sum]", body).onclick = async () => {
         S.sum = Object.assign(sumCfg(), {on: !sc.on}); save(); draw();
+        if (PH && S.sum.on) PH.askNotify();   // 手機版：打開時順便問通知權限
         const d = await syncSummary(true);
         UI.toast(!d ? "電腦連不上，下次打開會再同步" : S.sum.on ? `好，每天 ${S.sum.time} 推今日摘要` : "已關閉早上推播");
         draw();
