@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.27";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.28";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -1319,10 +1319,41 @@
     const near = withD.some(r => r.dist <= 5);
     return {near, far: !near, rows: withD.sort((a, b) => a.dist - b.dist)};
   }
+  // 台南市政府停車資訊（12/13）：272 處（公有、民營、路邊智慧停車格），TDX 只有 109 處；沒有 CORS → 外殼代查；不用 TDX 金鑰
+  // 查不到（網站掛了）就照舊用 TDX
+  const TN_PARK = "https://parkweb.tainan.gov.tw/api/parking.php";
+  const tnParks = force => cached("park_tn", 90, () => getJson(TN_PARK, {timeout: 25000}), {force});
+  const nn = v => { const x = parseInt(v, 10); return isFinite(x) && x >= 0 ? x : 0; };
+  async function tainanParking(lat, lon, kw, ki, area, force) {
+    let tn = null;
+    try { tn = await tnParks(force); } catch (e) { return null; }
+    if (!Array.isArray(tn) || !tn.length) return null;
+    const kwt = kw.replace(/臺/g, "台"), rows = [];
+    let upd = "";
+    for (const x of tn) {
+      const [la, lo] = String(x.lnglat || "").split(",").map(Number), okPos = isFinite(la) && isFinite(lo) && la > 20 && lo > 118;
+      let name = String(x.name || "").trim();
+      if (x.typeName === "智慧停車" && !/路邊/.test(name)) name += "（路邊停車格）";
+      const p = {name, area: String(x.zone || ""), address: String(x.address || "").replace(/臺/g, "台"), tel: "",
+        pay: String(x.chargeFee || "").trim() || (x.typeName ? x.typeName : ""), hours: String(x.chargeTime || "").trim(), ev: false, lat: okPos ? la : null, lon: okPos ? lo : null};
+      if ((area && p.area !== area) || (kwt && !p.name.includes(kwt) && !p.address.includes(kwt))) continue;
+      const total = ki ? nn(x.moto_total) + nn(x.motoDis_total) : nn(x.car_total) + nn(x.carDis_total) + nn(x.carWoman_total) + nn(x.carGreen_total);
+      const left = ki ? nn(x.moto) + nn(x.motoDis) : nn(x.car) + nn(x.carDis) + nn(x.carWoman) + nn(x.carGreen);
+      if (total <= 0) continue;
+      const dist = lat != null && p.lat != null ? haversine(lat, lon, p.lat, p.lon) : null;
+      rows.push(Object.assign(p, {avail: Math.min(left, total), total, dist}));
+      const t = String(x.update_time || "");
+      if (t > upd) upd = t;
+    }
+    const s = parkSort(rows, lat);
+    return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: upd.slice(11, 16), near: s.near, far: s.far,
+      areas: [...new Set(tn.map(x => String(x.zone || "")).filter(Boolean))].sort(), county: "臺南市", live: true, src: "臺南市政府交通局停車資訊"};
+  }
   H.parking = async q => {
     const county = (q.county || "臺北市").replace(/台/g, "臺");
     if (!TDX_CITY[county]) throw new PhoneError("沒有這個縣市");
     const lat = pf(q.lat), lon = pf(q.lon), kw = String(q.q || "").trim(), ki = q.kind === "motor" ? 1 : 0, area = q.area || "", force = !!q.refresh;
+    if (county === "臺南市") { const t = await tainanParking(lat, lon, kw, ki, area, force); if (t) return t; }
     const rows = [];
     if (county !== "臺北市") {
       const k = keys();

@@ -929,7 +929,8 @@
       try {
         d = await ask(); err = null;
         if (q && !d.rows.length && !area) {
-          const p = await geoQ(q);
+          // 自己加過的停車場名稱對到 → 直接用它的位置（不用再查地名）
+          const p = mine().find(m => m.name.includes(q) || q.includes(m.name)) || await geoQ(q);
           if (p) {
             geoFrom = q; loc = {q, name: q, lat: p.lat, lon: p.lon}; q = "";
             if (!S.p.park_county) county = nearestCounty(p.lat, p.lon);
@@ -938,7 +939,61 @@
         }
       }
       catch (e) { d = null; err = e; }
+      if (d) addMine();
       draw();
+    }
+    // 12/13：自己加的停車場（飯店、百貨自己的，政府資料沒有）：存手機，跟其他停車場一起照距離排，沒有即時空位
+    const mine = () => Array.isArray(S.p.park_mine) ? S.p.park_mine : [];
+    function addMine() {
+      const kw = q.replace(/臺/g, "台");
+      const add = mine().filter(m => tw(m.county) === tw(county) && (!kw || m.name.includes(kw) || (m.address || "").includes(kw)) && (!area || m.area === area))
+        .map(m => ({...m, mine: true, avail: null, total: 0, pay: "", hours: "", dist: loc ? haversine(loc.lat, loc.lon, m.lat, m.lon) : null}));
+      if (!add.length) return;
+      let rows = [...add, ...d.rows];
+      if (loc) {
+        const w = rows.filter(x => x.dist != null).sort((a, b) => a.dist - b.dist);
+        if (w.length) { d.near = w.some(x => x.dist <= 5); d.far = !d.near; rows = w; }
+      }
+      d.rows = rows; d.count += add.length;
+    }
+    function addMineSheet() {
+      const sh = UI.sheet("自己加停車場", `<p class="cap" style="text-align:left;margin:0 0 10px">政府資料沒有的停車場（例如飯店、百貨自己的）可以加在這裡，只存在這支手機。沒有即時空位，但會跟其他停車場一起照距離排、可以導航。</p>
+        <form data-f><label class="field" style="margin-bottom:8px"><input name="n" placeholder="名稱，例如：台糖長榮酒店第二停車場" aria-label="停車場名稱"></label>
+        <label class="field" style="margin-bottom:10px"><input name="a" placeholder="地址或地標，例如：台南市東區中華東路三段401號" aria-label="地址"></label>
+        <div class="btns"><button class="btn press" type="submit">用地址找位置加入</button><button class="btn ghost press" type="button" data-here>📍 我現在就在這裡</button></div></form>
+        <div data-res style="margin-top:10px"></div>
+        ${mine().length ? `<div class="label" style="margin-top:14px"><span>我加的停車場</span></div><div class="cardlist">${mine().map((m, i) => `<div class="rowi" style="grid-template-columns:1fr auto"><span class="w"><b>${esc(m.name)}</b><span>${esc(tw(m.county))}・${esc(m.address || "")}${m.rough ? "・大概位置" : ""}</span></span><button class="textbtn" data-del="${i}">刪除</button></div>`).join("")}</div>` : ""}`);
+      const res = $("[data-res]", sh), f = $("[data-f]", sh);
+      const put = (name, address, p, rough) => {
+        const c = nearestCounty(p.lat, p.lon);
+        const ar = (/([^市縣]{1,3}[區鄉鎮市])/.exec(address.replace(/^(台|臺)?[^市縣]{1,2}[市縣]/, "")) || [])[1] || "";
+        S.p.park_mine = [...mine().filter(m => m.name !== name), {name, address, lat: p.lat, lon: p.lon, county: c, area: ar, rough: !!rough}];
+        save(); UI.closeSheet(); UI.toast("已加入「" + name + "」"); load();
+      };
+      f.onsubmit = async e => {
+        e.preventDefault();
+        const name = f.n.value.trim(), address = f.a.value.trim();
+        if (!name) { res.innerHTML = `<div class="note">先打名稱。</div>`; return; }
+        res.innerHTML = `<div class="cap"><span class="spin"></span>找位置中…</div>`;
+        // 門牌號碼 OpenStreetMap 常常查不到：先試完整地址、名稱，再試去掉門牌（只到路段，標「大概位置」）
+        const road = address.replace(/\d+(之\d+)?號.*$/, "").replace(/\d+(巷|弄).*$/, "");
+        const tries = [[address, 0], [name.replace(/第?[一二三四五六七八九十\d]*(停車場|停車)$/, ""), 0], [road, 1]].filter(([t]) => t && t.length >= 2);
+        for (let i = 0; i < tries.length; i++) {
+          if (i) await new Promise(ok => setTimeout(ok, 1100));   // OpenStreetMap 查地名每秒最多 1 次
+          try { const g = await api("geo", {q: tries[i][0]}); if (g.places && g.places.length) return put(name, address, g.places[0], tries[i][1] && road !== address); } catch (e2) { /* 換下一種 */ }
+        }
+        res.innerHTML = `<div class="note">找不到這個地址的位置。可以到了停車場再按「📍 我現在就在這裡」加入。</div>`;
+      };
+      $("[data-here]", sh).onclick = async () => {
+        const name = f.n.value.trim();
+        if (!name) { res.innerHTML = `<div class="note">先打名稱。</div>`; return; }
+        res.innerHTML = `<div class="cap"><span class="spin"></span>定位中…</div>`;
+        try { const p = await locate(); put(name, f.a.value.trim(), p, 0); } catch (e) { res.innerHTML = locErrHtml(e); }
+      };
+      $$("[data-del]", sh).forEach(b => b.onclick = () => {
+        const i0 = +b.dataset.del, m = mine()[i0];
+        S.p.park_mine = mine().filter((x, i) => i !== i0); save(); UI.closeSheet(); UI.toast("已刪除「" + m.name + "」"); load();
+      });
     }
     function pickCounty() {
       const sh = UI.sheet("選縣市", `<div class="tiles">${PARK_COUNTIES.map(c => `<button class="tile press" data-c="${esc(c)}" aria-pressed="${c === county}">${esc(tw(c))}</button>`).join("")}</div>`);
@@ -951,25 +1006,25 @@
         <div class="seg sm" style="margin:10px 0"><button aria-pressed="${kind === "car"}" data-k="car">汽車</button><button aria-pressed="${kind === "motor"}" data-k="motor">機車</button></div>
         ${whereHtml(loc)}
         <form class="field" data-f style="margin-top:10px">${icon("search")}<input type="search" enterkeyhint="search" placeholder="打停車場名稱或地點，例如：台南車站" aria-label="搜尋停車場" value="${esc(q)}">${q ? `<button class="textbtn" type="button" data-clr>清除</button>` : ""}</form>
-        <div class="chips" style="margin-top:8px"><button class="chip press" aria-pressed="${!!area}" data-area>${esc(area || "全部行政區")}</button>${recent.map((x, i) => `<button class="chip press" data-rq="${i}">🕘 ${esc(x)}</button>`).join("")}</div>`;
+        <div class="chips" style="margin-top:8px"><button class="chip press" data-mine>＋ 自己加</button><button class="chip press" aria-pressed="${!!area}" data-area>${esc(area || "全部行政區")}</button>${recent.map((x, i) => `<button class="chip press" data-rq="${i}">🕘 ${esc(x)}</button>`).join("")}</div>`;
       if (d === undefined) h += `<div style="margin-top:12px">${skel(3)}</div>`;
       else if (!d) h += UI.errHtml(err, load);
       else {
         h += `<div class="label"><span>${d.near || d.far ? "離你最近" : d.live ? "空位最多" : "停車場"}・共 ${d.count} 個</span><span>${esc(d.upd ? d.upd + " 更新" : "")}</span></div>`;
         if (!d.live && d.count) h += `<div class="note" style="margin:0 0 8px">這個縣市沒有即時車位資料，只顯示總格數。</div>`;
-        if (geoFrom && loc && loc.q === geoFrom && !q) h += `<div class="cap" style="margin:0 0 8px">沒有叫「${esc(geoFrom)}」的停車場，改列它附近的，由近到遠。</div>`;
-        if (loc && d.far && d.rows.length) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}登記的停車場，最近的在 ${dist(d.rows[0].dist)}。</div>`;
+        if (geoFrom && loc && loc.q === geoFrom && !q && !d.rows.some(r => r.mine && r.name === geoFrom)) h += `<div class="cap" style="margin:0 0 8px">沒有叫「${esc(geoFrom)}」的停車場，改列它附近的，由近到遠。</div>`;
+        if (loc && d.far && d.rows.length) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}的停車場，最近的在 ${dist(d.rows[0].dist)}。</div>`;
         else if (loc && !d.near && !d.far && !q && !area && d.count) h += `<div class="cap" style="margin:0 0 8px">${esc(tw(county))}的停車場沒有座標，改依空位多少排。</div>`;
         // 12/13：飯店、百貨的私人停車場（例如台糖長榮酒店）不在交通部資料裡 → 搜不到時給 Google 地圖搜尋
-        h += !d.rows.length ? (q ? `<div class="note">交通部的停車場資料裡沒有「${esc(q)}」。飯店、百貨、醫院自己的停車場常常沒登記，可以<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(tw(county) + " " + q)}" target="_blank" rel="noopener">用 Google 地圖找「${esc(q)}」</a>。</div>`
+        h += !d.rows.length ? (q ? `<div class="note">停車場資料裡沒有「${esc(q)}」。飯店、百貨、醫院自己的停車場常常沒登記，可以按上面「＋ 自己加」，或<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(tw(county) + " " + q)}" target="_blank" rel="noopener">用 Google 地圖找「${esc(q)}」</a>。</div>`
           : area ? `<div class="note">沒有符合的停車場，換個關鍵字或行政區。</div>`
           : `<div class="note">交通部 TDX 目前沒有${esc(tw(county))}的停車場資料（例如新北市就沒有提供），可以換別的縣市，或用 Google 地圖搜「停車場」。</div>`) : `<div class="cardlist">${d.rows.map(p => {
           const pct = p.avail === null ? 0 : Math.min(100, p.avail / p.total * 100);
           const col = p.avail === null ? "#888" : pct >= 20 || p.avail >= 30 ? "#1f9d55" : p.avail > 0 ? "#d6a400" : "#d63a3a";
           return `<div class="rowi" style="grid-template-columns:1fr auto${p.lat ? " auto" : ""}"><span class="w"><b>${esc(p.name)}</b><span>${[esc(p.area), p.dist !== null && (d.near || d.far) ? dist(p.dist) : "", p.ev ? "⚡ 充電樁" : "", esc(p.address)].filter(Boolean).join("・")}</span>
             <span class="bar"><i style="width:${pct}%;background:${col}"></i></span>
-            <details><summary class="small" style="color:var(--accent)">收費、營業時間</summary><span>${esc(p.pay || "—")}<br>🕒 ${esc(p.hours || "—")}${p.tel ? "・☎ " + esc(p.tel) : ""}</span></details></span>
-            <span class="m" style="color:${col}">${p.avail === null ? (p.total ? `<small>共 </small>${p.total}<small> 格</small>` : "<small>無即時</small>") : `${p.avail}<small>/ ${p.total}</small>`}</span>
+            ${p.mine ? `<span class="small">⭐ 自己加的${p.rough ? "（大概位置）" : ""}・沒有即時空位</span>` : `<details><summary class="small" style="color:var(--accent)">收費、營業時間</summary><span>${esc(p.pay || "—")}<br>🕒 ${esc(p.hours || "—")}${p.tel ? "・☎ " + esc(p.tel) : ""}</span></details>`}</span>
+            <span class="m" style="color:${col}">${p.mine ? "<small>⭐</small>" : p.avail === null ? (p.total ? `<small>共 </small>${p.total}<small> 格</small>` : "<small>無即時</small>") : `${p.avail}<small>/ ${p.total}</small>`}</span>
             ${p.lat ? `<span class="acts"><a href="${navUrl(p.lat, p.lon)}" target="_blank" rel="noopener" aria-label="導航">${icon("nav")}</a></span>` : ""}</div>`; }).join("")}</div>`;
       }
       h += `<div class="src">資料來源：${esc(d && d.src || (county === "臺北市" ? "臺北市政府交通局" : "交通部 TDX 運輸資料流通服務"))}</div>`;
@@ -987,6 +1042,7 @@
       };
       const clr = $("[data-clr]", body); if (clr) clr.onclick = () => { q = ""; load(); };
       $$("[data-rq]", body).forEach(b => b.onclick = () => { q = recent[+b.dataset.rq]; load(); });
+      $("[data-mine]", body).onclick = addMineSheet;
       $("[data-area]", body).onclick = () => {
         const areas = d && d.areas ? d.areas : [];
         const sh = UI.sheet("選行政區", `<div class="tiles"><button class="tile press" data-a="" aria-pressed="${!area}">全部</button>${areas.map(a => `<button class="tile press" data-a="${esc(a)}" aria-pressed="${a === area}">${esc(a)}</button>`).join("")}</div>`);
