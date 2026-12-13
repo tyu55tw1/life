@@ -8,7 +8,7 @@
    - 還沒搬的功能：丟白話錯誤「手機版還在做這一項」，畫面照電腦版的錯誤框顯示。 */
 "use strict";
 (() => {
-  const PV = "0.26";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
+  const PV = "0.27";   // 手機版版本（改版要跟 sw.js 的 VER 一起加）
   const IS_BETA = /\/beta\//.test(location.pathname);
   const {store} = UI;
   const KK = "lifephone.keys", CK = "lifephone.cache", CACHE_VER = 1, CACHE_MAX = 1500000;
@@ -287,10 +287,12 @@
       days.push({label: mdLabel(wd[i].t), hi: his.length ? String(Math.max(...his)) : "-", lo: los.length ? String(Math.min(...los)) : "-",
         rain: Math.max(0, ...ix.map(j => firstInt(wc("降雨機率", j).t) || 0)), desc, icon: cwaIcon(desc)});
     }
-    const desc = descOf(0), ms = firstInt(col("風速(m/s)", 0).t);
+    const desc = descOf(0), ms = firstInt(col("風速(m/s)", 0).t), nowT = firstInt(now.C_T);
+    // 12/13：現在實測 28° 但今天預報最高 25°，畫面看起來矛盾 → 今天的最高／最低把實測也算進去
+    if (nowT != null && days[0].hi !== "-") { days[0].hi = String(Math.max(+days[0].hi, nowT)); days[0].lo = String(Math.min(+days[0].lo, nowT)); }
     return {area, temp: now.C_T || String(firstInt(col("溫度", 0).t) ?? "-"), feel: now.C_AT || String(firstInt(col("體感溫度", 0).t) ?? "-"),
       humid: now.RH || String(firstInt(col("相對溼度", 0).t) ?? "-"), wind: ms == null ? "-" : String(Math.round(ms * 3.6)),
-      uv: String(firstInt(wc("紫外線", 0).t) ?? 0), vis: "-", desc, icon: cwaIcon(desc), rain: days[0].rain, days, hours, src: "中央氣象署"};
+      uv: String(firstInt(wc("紫外線", 0).t) ?? 0), vis: "-", sunrise: now.Sunrise || "", sunset: now.Sunset || "", desc, icon: cwaIcon(desc), rain: days[0].rain, days, hours, src: "中央氣象署"};
   }
 
   // ── 空氣品質（life.py 的 parse_aqi／aqi_level 照搬）──
@@ -1310,9 +1312,12 @@
   }
   const PARK_KEYS = ["name", "area", "address", "tel", "pay", "hours", "ev", "lat", "lon"];
   const pick = (p, ks) => { const o = {}; for (const k of ks) o[k] = p[k]; return o; };
-  function parkSort(rows, lat) {   // 附近 5 公里內有就照距離，不然照空位多到少
-    const near = lat != null && rows.some(r => r.dist != null && r.dist <= 5);
-    return {near, rows: near ? rows.filter(r => r.dist != null).sort((a, b) => a.dist - b.dist) : rows.sort((a, b) => (b.avail ?? -1) - (a.avail ?? -1))};
+  function parkSort(rows, lat) {   // 有選位置就照距離（far：5 公里內都沒有，還是照距離、畫面說最近的多遠）；沒選位置照空位多到少
+    // 12/13 改：之前 5 公里內沒有就改照空位排，選安定（最近的停車場 6.6 公里）看起來像沒反應
+    const withD = lat != null ? rows.filter(r => r.dist != null) : [];
+    if (!withD.length) return {near: false, far: false, rows: rows.sort((a, b) => (b.avail ?? -1) - (a.avail ?? -1))};
+    const near = withD.some(r => r.dist <= 5);
+    return {near, far: !near, rows: withD.sort((a, b) => a.dist - b.dist)};
   }
   H.parking = async q => {
     const county = (q.county || "臺北市").replace(/台/g, "臺");
@@ -1342,7 +1347,7 @@
         rows.push(Object.assign(pick(p, PARK_KEYS), {avail: left, total: Math.max(total, left || 0), dist}));
       }
       const s = parkSort(rows, lat);
-      return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: avr ? avr.upd : "", near: s.near, areas: [...new Set(parks.map(p => p.area).filter(Boolean))].sort(),
+      return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: avr ? avr.upd : "", near: s.near, far: s.far, areas: [...new Set(parks.map(p => p.area).filter(Boolean))].sort(),
         county, live: !!(avr && Object.keys(avr.av).length), src: "交通部 TDX 運輸資料流通服務"};
     }
     const [desc, avr] = await Promise.all([tpeParks(), within(tpeAvail(force), 25000)]);
@@ -1354,7 +1359,7 @@
       rows.push(Object.assign(pick(p, PARK_KEYS), {avail: (avail[p.id] || [null, null])[ki], total, dist}));
     }
     const s = parkSort(rows, lat);
-    return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: avr ? avr.upd : "", near: s.near, areas: [...new Set(desc.map(p => p.area).filter(Boolean))].sort(),
+    return {rows: s.rows.slice(0, 40), count: s.rows.length, upd: avr ? avr.upd : "", near: s.near, far: s.far, areas: [...new Set(desc.map(p => p.area).filter(Boolean))].sort(),
       county, live: Object.keys(avail).length > 0, src: "臺北市政府交通局"};
   };
 

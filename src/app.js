@@ -443,7 +443,7 @@
           : aqd && aqd.om ? {avg: aqd.om.aqi} : null;
         h += wxCardHtml(w, aqAvg, c) + `<div class="kv" style="margin-top:10px"><div><span>體感</span><b>${esc(w.feel)}°</b></div><div><span>濕度</span><b>${esc(w.humid)}%</b></div>
           <div><span>風速</span><b>${esc(w.wind)}</b><span>km/h</span></div><div><span>紫外線</span><b>${esc(w.uv)}</b><span>${uvText(w.uv)}</span></div>
-          <div><span>能見度</span><b>${esc(w.vis)}</b><span>公里</span></div><div><span>降雨機率</span><b>${esc(w.rain)}%</b></div></div>`;
+          ${w.vis === "-" && w.sunset ? `<div><span>日出・日落</span><b>${esc(w.sunset)}</b><span>日出 ${esc(w.sunrise)}</span></div>` : `<div><span>能見度</span><b>${esc(w.vis)}</b><span>公里</span></div>`}<div><span>降雨機率</span><b>${esc(w.rain)}%</b></div></div>`;
         if ((w.hours || []).length) h += `<div class="label"><span>接下來 24 小時</span><span>每 3 小時</span></div><div class="hours">${w.hours.map(x =>
           `<div class="hr${x.day ? " nd" : ""}">${esc(x.t)}<span class="e">${esc(x.icon)}</span><b>${esc(x.temp)}°</b><span class="rn">☔ ${esc(x.rain)}%</span></div>`).join("")}</div>`;
         h += `<div class="label"><span>未來三天</span></div><div class="cardlist">${(w.days || []).map(d => `<div class="dayrow"><b>${esc(d.label)}</b><span class="e">${esc(d.icon)}</span>
@@ -935,14 +935,15 @@
       if (d === undefined) h += `<div style="margin-top:12px">${skel(3)}</div>`;
       else if (!d) h += UI.errHtml(err, load);
       else {
-        h += `<div class="label"><span>${d.near ? "離你最近" : d.live ? "空位最多" : "停車場"}・共 ${d.count} 個</span><span>${esc(d.upd ? d.upd + " 更新" : "")}</span></div>`;
+        h += `<div class="label"><span>${d.near || d.far ? "離你最近" : d.live ? "空位最多" : "停車場"}・共 ${d.count} 個</span><span>${esc(d.upd ? d.upd + " 更新" : "")}</span></div>`;
         if (!d.live && d.count) h += `<div class="note" style="margin:0 0 8px">這個縣市沒有即時車位資料，只顯示總格數。</div>`;
-        if (loc && !d.near && !q && !area && d.count) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}的停車場${d.live ? "，改依空位多少排" : ""}。</div>`;
+        if (loc && d.far && d.rows.length) h += `<div class="cap" style="margin:0 0 8px">你選的位置附近 5 公里內沒有${esc(tw(county))}登記的停車場，最近的在 ${dist(d.rows[0].dist)}。</div>`;
+        else if (loc && !d.near && !d.far && !q && !area && d.count) h += `<div class="cap" style="margin:0 0 8px">${esc(tw(county))}的停車場沒有座標，改依空位多少排。</div>`;
         h += !d.rows.length ? (q || area ? `<div class="note">沒有符合的停車場，換個關鍵字或行政區。</div>`
           : `<div class="note">交通部 TDX 目前沒有${esc(tw(county))}的停車場資料（例如新北市就沒有提供），可以換別的縣市，或用 Google 地圖搜「停車場」。</div>`) : `<div class="cardlist">${d.rows.map(p => {
           const pct = p.avail === null ? 0 : Math.min(100, p.avail / p.total * 100);
           const col = p.avail === null ? "#888" : pct >= 20 || p.avail >= 30 ? "#1f9d55" : p.avail > 0 ? "#d6a400" : "#d63a3a";
-          return `<div class="rowi" style="grid-template-columns:1fr auto${p.lat ? " auto" : ""}"><span class="w"><b>${esc(p.name)}</b><span>${[esc(p.area), p.dist !== null && d.near ? dist(p.dist) : "", p.ev ? "⚡ 充電樁" : "", esc(p.address)].filter(Boolean).join("・")}</span>
+          return `<div class="rowi" style="grid-template-columns:1fr auto${p.lat ? " auto" : ""}"><span class="w"><b>${esc(p.name)}</b><span>${[esc(p.area), p.dist !== null && (d.near || d.far) ? dist(p.dist) : "", p.ev ? "⚡ 充電樁" : "", esc(p.address)].filter(Boolean).join("・")}</span>
             <span class="bar"><i style="width:${pct}%;background:${col}"></i></span>
             <details><summary class="small" style="color:var(--accent)">收費、營業時間</summary><span>${esc(p.pay || "—")}<br>🕒 ${esc(p.hours || "—")}${p.tel ? "・☎ " + esc(p.tel) : ""}</span></details></span>
             <span class="m" style="color:${col}">${p.avail === null ? (p.total ? `<small>共 </small>${p.total}<small> 格</small>` : "<small>無即時</small>") : `${p.avail}<small>/ ${p.total}</small>`}</span>
